@@ -19,11 +19,11 @@ from datetime import datetime
 
 WORKSPACE = "/home/roni/Roni_workspace"
 DIARIES = os.path.join(WORKSPACE, "agent_diaries")
-WC = os.path.join(os.path.expanduser("~"), ".local/bin/wake-condom")  # one wake path, 200-token budget enforced
+WC = "/home/roni-saguey/.local/bin/wake-condom"  # one wake path, 200-token budget enforced
 
 # agent -> (workspace dir, state dir)
 AGENTS = {
-    "gideon": (os.path.expanduser("~"), os.path.join(os.path.expanduser("~"), ".local/state/opencode")),
+    "gideon": ("/home/roni-saguey", "/home/roni-saguey/.local/state/opencode"),
     "felicity": (os.path.join(WORKSPACE, "bugbounty_agent"), os.path.join(WORKSPACE, "bugbounty_agent", "state")),
     "frank": (os.path.join(WORKSPACE, "frank_freelance_agent"), os.path.join(WORKSPACE, "frank_freelance_agent", "state")),
     "gary": (os.path.join(WORKSPACE, "gary_green_data_agent"), os.path.join(WORKSPACE, "gary_green_data_agent", "state")),
@@ -64,6 +64,7 @@ def main():
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--agent", action="append", help="limit to one agent (repeatable)")
     ap.add_argument("--force", action="store_true", help="wake even if paused")
+    ap.add_argument("--probe", action="store_true", help="print the wake text for wake-condom")
     args = ap.parse_args()
 
     now = datetime.now()
@@ -85,6 +86,10 @@ def main():
             skipped.append(f"{agent}: no session id")
             continue
         text = wake_text(agent, now)
+        if args.probe:
+            print(text, flush=True)
+            woken += 1
+            continue
         if args.dry_run:
             print(f"--- would wake {agent} ({sid}) -> {os.path.join(DIARIES, agent, f'summary_{now:%d_%m_%Y}.md')}")
             woken += 1
