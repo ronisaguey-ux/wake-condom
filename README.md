@@ -21,7 +21,7 @@ condition shells are bounded by an 8 s timeout.
 
 | path | what |
 |---|---|
-| `bin/wake-condom.js` | MCP server + scheduler (roles: `serve`, `loop`, `tick`, `list`, `create`) |
+| `dist/wake-condom.js` | MCP server + scheduler (roles: `serve`, `loop`, `tick`, `list`, `create`) |
 | `test/run.sh` | contract tests: budget rejection, activation, repetition |
 | `systemd/wake-condom.service` | scheduler, 15 s tick |
 | `tele/tele_poller.py` | Telegram long-poll → one inbox line per message → short wake (plain messages background the running tool; only `/interrupt` aborts) |
