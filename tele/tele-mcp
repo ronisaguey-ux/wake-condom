@@ -38,7 +38,7 @@ const HOME = homedir();
 const AGENT = (process.env.AGENT_NAME || "").trim().toLowerCase();
 const IS_GIDEON = AGENT === "gideon";
 const WORKSPACES = {
-  gideon: "$HOME",
+  gideon: process.env.HOME || "~",
   felicity: "/home/roni/Roni_workspace/bugbounty_agent",
   frank: "/home/roni/Roni_workspace/frank_freelance_agent",
   gary: "/home/roni/Roni_workspace/gary_green_data_agent",
