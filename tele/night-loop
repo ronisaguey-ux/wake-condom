@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+# Night loop: wake this session with the next item of the perfection queue.
+# The owner asked for continuous work overnight; this is the clock, not the work.
+set -euo pipefail
+
+QUEUE="$HOME/.local/state/opencode/perfection-queue.md"
+LOG="$HOME/.local/state/opencode/night-loop.log"
+PIN="$HOME/.local/state/opencode/openbot_session"
+
+[ -f "$QUEUE" ] || exit 0
+SESSION=$(cat "$PIN" 2>/dev/null | tr -d '[:space:]')
+[ -n "$SESSION" ] || exit 0
+
+NEXT=$(grep -m1 '^- \[ \]' "$QUEUE" | sed 's/^- \[ \] //')
+if [ -z "$NEXT" ]; then
+  echo "$(date -Is) queue empty, not waking" >> "$LOG"
+  exit 0
+fi
+
+# Do not stack wakes: if a turn is already running for this item, skip.
+if pgrep -f "cargo (build|test)" >/dev/null 2>&1; then
+  echo "$(date -Is) build running, skip" >> "$LOG"
+  exit 0
+fi
+
+printf '%s wake: %s\n' "$(date -Is)" "$NEXT" >> "$LOG"
+"$HOME/.local/bin/wake-condom" send --session "$SESSION" --message \
+  "NIGHT LOOP (self-scheduled, the owner is asleep). Continue the perfection loop. Next item: $NEXT
+
+Method, in order: measure the current fallback count; reproduce this item in the smallest file that still fails under both --lexer and --deep; decide which reader is actually wrong; fix it; prove it byte for byte on the reproduction; re-measure every file (a fix that flips one and breaks two is reverted and said so); run the workspace suite and Felicity's; commit and push conventional, two files at most; then tick this line in $QUEUE and append the next item. Do not report to tele unless something is broken or a milestone lands." \
+  >> "$LOG" 2>&1 || true

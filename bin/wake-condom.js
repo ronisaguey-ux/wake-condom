@@ -3,7 +3,7 @@
 // Roles: serve (MCP stdio) | loop (scheduler) | tick (one pass) | list | create
 // Owner rule (2026-12-07): a wake message may NEVER exceed 200 tokens. Every fire is
 // a full-context turn, so budget is enforced at creation and re-checked before firing.
-import { mkdirSync, readFileSync, renameSync, writeFileSync, appendFileSync, existsSync, openSync, closeSync, unlinkSync, statSync } from "node:fs";
+import { mkdirSync, readFileSync, readdirSync, renameSync, writeFileSync, appendFileSync, existsSync, openSync, closeSync, unlinkSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { spawnSync } from "node:child_process";
@@ -64,6 +64,54 @@ function load() { try { const d = JSON.parse(readFileSync(STORE, "utf8")); retur
 function save(d) { mkdirSync(STATE_DIR, { recursive: true }); const t = `${STORE}.${process.pid}.tmp`; writeFileSync(t, JSON.stringify(d, null, 2) + "\n"); renameSync(t, STORE); }
 function newId() { return `wake_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`; }
 const SESSION_RE = /^ses_[A-Za-z0-9]+$/;
+
+// Agent registry: every agent's own pinned session, resolved from its workspace.
+// Owner (2026-12-07): "allow to send wakes to other agents". Naming the agent is
+// enough; the pin file is the source of truth and it is re-read on every send.
+const WORKSPACES = [
+  join(homedir(), "Roni_workspace"),
+  "/home/roni/Roni_workspace",
+];
+function agentPins() {
+  const out = {};
+  for (const root of WORKSPACES) {
+    let entries = [];
+    try { entries = readdirSync(root, { withFileTypes: true }); } catch { continue; }
+    for (const ent of entries) {
+      if (!ent.isDirectory()) continue;
+      for (const name of ["session_id", "attach_session"]) {
+        try {
+          const sid = readFileSync(join(root, ent.name, "state", name), "utf8").trim().split("\n")[0].trim();
+          if (sid && SESSION_RE.test(sid)) { out[ent.name] = sid; break; }
+        } catch {}
+      }
+    }
+  }
+  try {
+    const g = readFileSync(join(homedir(), ".local/state/opencode/openbot_session"), "utf8").trim().split("\n")[0].trim();
+    if (g) out.gideon = g;
+  } catch {}
+  return out;
+}
+const AGENT_ALIASES = {
+  felicity: "bugbounty_agent", dave: "george_social_media_assistant",
+  rory: "mick_rory_leadgen_agent", mickrory: "mick_rory_leadgen_agent",
+  mrkrabs: "mr_krabs_flipper_agent", krabs: "mr_krabs_flipper_agent",
+  george: "george_social_media_assistant", gary: "gary_green_data_agent",
+  frank: "frank_freelance_agent", jimmy: "jimmy_reddit_agent",
+  roz: "roz_flipper_agent", shrek: "shrek_content_agent", gideon: "gideon",
+};
+function resolveAgent(name) {
+  let want = String(name || "").trim().toLowerCase();
+  want = AGENT_ALIASES[want] || want;
+  if (!want) throw new Error("agent name is empty");
+  const pins = agentPins();
+  for (const [dir, sid] of Object.entries(pins)) {
+    const base = dir.toLowerCase();
+    if (base === want || base.startsWith(want) || base.split(/[_-]/)[0] === want || base.includes(want)) return { agent: dir, session: sid };
+  }
+  throw new Error(`unknown agent ${name}; known: ${Object.keys(pins).join(", ")}`);
+}
 function resolveSession(explicit) {
   if (explicit) {
     const sid = String(explicit).trim();
@@ -107,10 +155,17 @@ export function buildWake(input) {
   if (at != null && repeat !== "once" && every == null) throw new Error("a recurring wake also needs every_seconds");
   if (repeat !== "once" && every == null && !condition) throw new Error("a recurring wake needs every_seconds or a condition");
 
-  const session = resolveSession(input?.session) || null;
-  if (!session) throw new Error("no target session (pass session, or make sure the pin file exists)");
+  let session = input?.session ? resolveSession(input.session) : null;
+  let agent = input?.agent ? String(input.agent).toLowerCase() : null;
+  if (!session && agent) {
+    const hit = resolveAgent(agent);
+    session = hit.session;
+    agent = hit.agent;
+  }
+  if (!session) session = resolveSession(null) || null;
+  if (!session) throw new Error("no target session (pass session or agent, or make sure the pin file exists)");
   return {
-    id: newId(), message, tokens, agent_message: agentMessage, session,
+    id: newId(), message, tokens, agent_message: agentMessage, session, agent,
     title: input?.title ? String(input.title).slice(0, 80) : null,
     at, condition, every_seconds: every, repeat, count,
     runs: 0, created_at: now(), last_run_at: null, status: "active",
@@ -164,6 +219,9 @@ const TOOLS = [
   { name: "wake_list", description: "List wakes with status, schedule and run counts.", inputSchema: { type: "object", properties: { status: { type: "string" }, limit: { type: "number" } } } },
   { name: "wake_cancel", description: "Cancel a wake by id.", inputSchema: { type: "object", properties: { id: { type: "string" } }, required: ["id"] } },
   { name: "wake_run", description: "Fire a wake immediately.", inputSchema: { type: "object", properties: { id: { type: "string" } }, required: ["id"] } },
+  { name: "wake_update", description: "Update an existing wake: message, at, condition, every_seconds, repeat, count, status(active|cancelled). Re-validates the token budget.", inputSchema: { type: "object", properties: { id: { type: "string" }, message: { type: "string" }, at: { type: "string" }, condition: { type: "string" }, every_seconds: { type: "number" }, repeat: { type: "string", enum: ["once", "times", "infinite"] }, count: { type: "number" }, status: { type: "string" }, agent_message: { type: "boolean" } }, required: ["id"] } },
+  { name: "wake_agents", description: "List the agents a wake can target, with the pinned session each name resolves to.", inputSchema: { type: "object", properties: {} } },
+  { name: "wake_send", description: "Send a budgeted wake to an agent NOW without scheduling it (hand-off/ping). 200 tokens, or 500 when agent_message.", inputSchema: { type: "object", properties: { message: { type: "string" }, agent: { type: "string" }, session: { type: "string" }, agent_message: { type: "boolean" } }, required: ["message"] } },
   { name: "wake_check", description: "Check a message against the 200-token budget (500 for agent_message) without creating anything.", inputSchema: { type: "object", properties: { message: { type: "string" }, agent_message: { type: "boolean" } }, required: ["message"] } },
 ];
 
@@ -192,6 +250,37 @@ function handleTool(name, args) {
     const w = data.wakes.find((x) => x.id === args?.id); if (!w) return err(`no wake ${args?.id}`);
     const r = fire(w); if (r.ok) { w.runs += 1; w.last_run_at = now(); }
     save(data); return r.ok ? ok({ ok: true, id: w.id, runs: w.runs }) : err(r.reason);
+  }
+  if (name === "wake_update") {
+    const w = data.wakes.find((x) => x.id === args?.id); if (!w) return err(`no wake ${args?.id}`);
+    try {
+      if (args.message != null) {
+        const tokens = countTokens(args.message);
+        const cap = (args.agent_message ?? w.agent_message) ? MAX_TOKENS_AGENT : MAX_TOKENS;
+        if (tokens > cap) throw new Error(`wake message is ${tokens} tokens; limit is ${cap}`);
+        w.message = String(args.message); w.tokens = tokens; w.agent_message = Boolean(args.agent_message ?? w.agent_message);
+      }
+      if (args.at != null) { const v = /^\d+(\.\d+)?$/.test(String(args.at)) ? Number(args.at) : Date.parse(String(args.at)) / 1000; if (!Number.isFinite(v)) throw new Error("bad at"); w.at = v; }
+      if (args.condition != null) w.condition = args.condition ? String(args.condition) : null;
+      if (args.every_seconds != null) w.every_seconds = Number(args.every_seconds);
+      if (args.repeat != null) w.repeat = String(args.repeat);
+      if (args.count != null) w.count = Number(args.count);
+      if (args.status != null) w.status = String(args.status);
+      save(data);
+      return ok({ ok: true, wake: w });
+    } catch (e) { return err(e.message); }
+  }
+  if (name === "wake_agents") {
+    const pins = agentPins();
+    return ok({ agents: Object.entries(pins).map(([agent, session]) => ({ agent, session })) });
+  }
+  if (name === "wake_send") {
+    try {
+      const w = buildWake({ message: args?.message, session: args?.session, agent: args?.agent, agent_message: args?.agent_message, after_seconds: 0, repeat: "once" });
+      const res = fire(w);
+      log(`send ${w.session} ok=${res.ok} tokens=${w.tokens}`);
+      return res.ok ? ok({ ok: true, session: w.session, agent: w.agent, tokens: w.tokens }) : err(res.reason);
+    } catch (e) { return err(e.message); }
   }
   if (name === "wake_check") {
     const m = String(args?.message ?? ""); const tokens = countTokens(m);
@@ -233,8 +322,16 @@ if (cmd === "serve") startMcp();
 else if (cmd === "loop") { log(`loop tick=${TICK_MS}`); const go = () => { try { runTick(); } catch (e) { log(`tick error ${e.message}`); } }; go(); setInterval(go, TICK_MS); }
 else if (cmd === "tick") console.log(JSON.stringify({ fired: runTick() }, null, 2));
 else if (cmd === "list") console.log(JSON.stringify(load().wakes, null, 2));
+else if (cmd === "agents") console.log(JSON.stringify(agentPins(), null, 2));
+else if (cmd === "send") {
+  const f = {}; for (let i = 0; i < rest.length; i += 2) f[rest[i].replace(/^--/, "")] = rest[i + 1];
+  const w = buildWake({ message: f.message, session: f.session, agent: f.agent, agent_message: f.agent_message === "1" || f["agent-message"] === "1", after_seconds: 0, repeat: "once" });
+  const r = fire(w);
+  console.log(JSON.stringify({ ok: r.ok, session: w.session, agent: w.agent, tokens: w.tokens, reason: r.reason || null }, null, 2));
+  if (!r.ok) process.exit(1);
+}
 else if (cmd === "create") {
   const f = {}; for (let i = 0; i < rest.length; i += 2) f[rest[i].replace(/^--/, "")] = rest[i + 1];
-  const w = buildWake({ message: f.message, title: f.title, at: f.at, after_seconds: f.after, condition: f.condition, every_seconds: f.every, repeat: f.repeat, count: f.count, session: f.session, agent_message: f.agent_message === "1" || f.agent_message === "true" || f["agent-message"] === "1" });
+  const w = buildWake({ message: f.message, title: f.title, at: f.at, after_seconds: f.after, condition: f.condition, every_seconds: f.every, repeat: f.repeat, count: f.count, session: f.session, agent: f.agent, agent_message: f.agent_message === "1" || f.agent_message === "true" || f["agent-message"] === "1" });
   const d = load(); d.wakes.push(w); save(d); console.log(JSON.stringify({ ok: true, id: w.id, tokens: w.tokens }, null, 2));
 } else { console.error("usage: wake-condom.js serve|loop|tick|list|create --message ... --after N"); process.exit(2); }
