@@ -1,6 +1,0 @@
-#!/bin/bash
-# wake-gideon — compatibility shim: wake Gideon through wake-condom (one wake path,
-# 200-token budget). Kept because watchdogs and timers already call this name.
-set -uo pipefail
-text="${1:-wake with no text}"
-exec /home/roni-saguey/.local/bin/wake-condom send --agent gideon --message "$text"

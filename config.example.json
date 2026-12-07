@@ -1,0 +1,17 @@
+{
+  "stateDir": "~/.local/state/wake-condom",
+  "defaultSessionFile": "~/.local/state/opencode/openbot_session",
+  "serviceJson": "~/.local/state/opencode/service.json",
+  "budget": { "maxTokens": 200, "maxTokensAgent": 500, "maxChars": 800, "maxCharsAgent": 2000 },
+  "maxActiveWakes": 500,
+  "tickMs": 15000,
+  "lockStaleSeconds": 60,
+  "logMaxBytes": 5242880,
+  "conditionTimeoutMs": 8000,
+  "agents": {
+    "workspaces": ["~/agents"],
+    "pinFiles": ["state/session_id", "state/attach_session"],
+    "defaultName": "default",
+    "aliases": {}
+  }
+}
