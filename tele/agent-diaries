@@ -19,11 +19,11 @@ from datetime import datetime
 
 WORKSPACE = "/home/roni/Roni_workspace"
 DIARIES = os.path.join(WORKSPACE, "agent_diaries")
-WC = "/home/roni-saguey/.local/bin/wake-condom"  # one wake path, 200-token budget enforced
+WC = "${HOME}/.local/bin/wake-condom"  # one wake path, 200-token budget enforced
 
 # agent -> (workspace dir, state dir)
 AGENTS = {
-    "gideon": ("/home/roni-saguey", "/home/roni-saguey/.local/state/opencode"),
+    "gideon": ("${HOME}", "${HOME}/.local/state/opencode"),
     "felicity": (os.path.join(WORKSPACE, "bugbounty_agent"), os.path.join(WORKSPACE, "bugbounty_agent", "state")),
     "frank": (os.path.join(WORKSPACE, "frank_freelance_agent"), os.path.join(WORKSPACE, "frank_freelance_agent", "state")),
     "gary": (os.path.join(WORKSPACE, "gary_green_data_agent"), os.path.join(WORKSPACE, "gary_green_data_agent", "state")),
