@@ -1,0 +1,160 @@
+#!/usr/bin/env node
+// tele-mcp — the Telegram surface as two MCP tools behind the compactor.
+//
+// Owner (2026-11-28): "make the tele shit an mcp that loads under the compactor
+// rather than making y'all send bash commands each time, just have it so u have
+// 2 simple commands, tele_send and tele_read, and then have the tele gate block
+// u till u make exactly those 2 commands".
+//
+//   tele_send {text}  — deliver a message to the owner on Gideon's bot. Runs
+//                       ~/.local/bin/tele-report, so the reply stamp the gate
+//                       reads is written by the one code path that actually
+//                       delivers.
+//   tele_read {limit} — the owner's messages since this session last read them,
+//                       and the read stamp the gate reads is written here.
+//
+// Both stamps live in ~/.local/state/opencode/tele-gate.json; the cursor for
+// tele_read lives beside it in tele-mcp-cursor.json.
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { dirname, join } from "node:path";
+import { spawnSync } from "node:child_process";
+import { pathToFileURL } from "node:url";
+
+const SDK = "/home/roni/Roni_workspace/tool-call-compactor/node_modules/@modelcontextprotocol/sdk/dist/esm/server/mcp.js";
+const { McpServer } = await import(pathToFileURL(SDK).href);
+const { createRequire } = await import("node:module");
+const requireFromCompactor = createRequire("/home/roni/Roni_workspace/tool-call-compactor/package.json");
+const z = requireFromCompactor("zod");
+
+const HOME = homedir();
+
+/**
+ * Every agent runs as the same user, so a single hardcoded inbox made Gideon's
+ * queue the gate source for everyone: an agent's tele_read stamped HIS gate and
+ * its own lock could never lift. Identity comes from AGENT_NAME (exported by the
+ * compactor wrapper), and each agent gets its own inbox, stamps and sender.
+ */
+const AGENT = (process.env.AGENT_NAME || "").trim().toLowerCase();
+const IS_GIDEON = AGENT === "gideon";
+const WORKSPACES = {
+  gideon: "/home/roni-saguey",
+  felicity: "/home/roni/Roni_workspace/bugbounty_agent",
+  frank: "/home/roni/Roni_workspace/frank_freelance_agent",
+  gary: "/home/roni/Roni_workspace/gary_green_data_agent",
+  george: "/home/roni/Roni_workspace/george_social_media_assistant",
+  jimmy: "/home/roni/Roni_workspace/jimmy_reddit_agent",
+  mick: "/home/roni/Roni_workspace/mick_rory_leadgen_agent",
+  mrkrabs: "/home/roni/Roni_workspace/mr_krabs_flipper_agent",
+  roz: "/home/roni/Roni_workspace/roz_flipper_agent",
+  shrek: "/home/roni/Roni_workspace/shrek_content_agent",
+};
+const AGENT_HOME = WORKSPACES[AGENT] ?? join(HOME, "Roni_workspace", AGENT || "unknown-agent");
+
+/**
+ * SESSION SCOPED (owner, 2026-11-30: "make EVERYTHING session scoped"). The inbox and gate
+ * state belong to the SESSION that owns them, never to an agent-wide path: this box shares one
+ * HOME and one opencode server, so an agent-wide path is how one agent read another's messages.
+ * Resolved from the pinned session id, the same rule as ~/.local/bin/tele-scope.
+ */
+function sessionScope() {
+  // ★ GIDEON'S PIN IS NOT A SHARED POINTER (owner 2026-12-02). The old order read
+  // openbot_session for EVERY agent, so a non-Gideon pane whose own attach_session
+  // was stale resolved to Gideon's session: tele_read showed his messages and
+  // stamped his gate. A foreign agent only ever resolves within its own workspace.
+  const pins = IS_GIDEON
+    ? [process.env.OC2_PIN, join(HOME, ".local/state/opencode", "openbot_session"), join(AGENT_HOME, "state", "attach_session"), join(AGENT_HOME, "state", "session_id")]
+    : [process.env.OC2_PIN, join(AGENT_HOME, "state", "attach_session"), join(AGENT_HOME, "state", "session_id")];
+  for (const p of pins) {
+    if (!p) continue;
+    try {
+      const sid = String(readFileSync(p, "utf8")).trim();
+      if (sid) return join(HOME, ".local/state/opencode/sessions", sid);
+    } catch {}
+  }
+  return "";
+}
+const SCOPE = sessionScope();
+const INBOX = SCOPE ? join(SCOPE, "inbox.jsonl") : (IS_GIDEON ? "/tmp/clone_inbox.jsonl" : join(AGENT_HOME, "state", "inbox.jsonl"));
+const STATE_DIR = SCOPE || (IS_GIDEON ? join(HOME, ".local/state/opencode") : join(AGENT_HOME, "state"));
+const GATE = join(STATE_DIR, "tele-gate.json");
+const CURSOR = join(STATE_DIR, "tele-mcp-cursor.json");
+const REPORTER = join(HOME, ".local/bin/tele-report");
+
+/** Send on this agent's own bot. Gideon's reporter is NEVER another agent's fallback. */
+function sender() {
+  if (IS_GIDEON) return [REPORTER];
+  if (!AGENT) {
+    throw new Error("this tele server has no AGENT_NAME, so it cannot know whose bot it owns — refusing rather than posting on Gideon's");
+  }
+  const perAgent = join(HOME, ".local/bin", `tele-send-${AGENT}`);
+  if (existsSync(perAgent)) return [perAgent];
+  for (const rel of ["tools/tg_send.py", "tools/telegram_bridge.py"]) {
+    const p = join(AGENT_HOME, rel);
+    if (existsSync(p)) return ["python3", p];
+  }
+  for (const rel of ["bot.env", "state/bot.env"]) {
+    const p = join(AGENT_HOME, rel);
+    if (existsSync(p)) return ["python3", join(HOME, "Roni_workspace/telebridge/tele_own_mcp.py"), "--send-once"];
+  }
+  throw new Error(`no sender exists for agent ${AGENT}: refusing, because the only remaining option was Gideon's bot`);
+}
+
+function readJson(path, fallback) {
+  try { return JSON.parse(readFileSync(path, "utf8")); } catch { return fallback; }
+}
+
+function writeJson(path, value) {
+  try {
+    mkdirSync(dirname(path), { recursive: true });
+    const temp = `${path}.${process.pid}.tmp`;
+    writeFileSync(temp, JSON.stringify(value) + "\n");
+    renameSync(temp, path);
+  } catch {}
+}
+
+function stampRead() { writeJson(GATE, { ...readJson(GATE, {}), read_ts: Date.now() / 1000 }); }
+
+const server = new McpServer({ name: "tele", version: "1.0.0" });
+
+server.tool(
+  "tele_send",
+  `Send a Telegram message to the owner on this agent's bot (${AGENT}). Use it for every acknowledgement and every done report; it writes the reply stamp the tele gate requires.`,
+  { text: z.string().min(1).describe("the message body, plain text") },
+  async ({ text }) => {
+    const [cmd, ...pre] = sender();
+    const r = spawnSync(cmd, [...pre, text], { encoding: "utf8", timeout: 60000 });
+    const out = `${r.stdout ?? ""}${r.stderr ?? ""}`.trim();
+    if (r.status !== 0) {
+      return { content: [{ type: "text", text: `tele_send failed (exit ${r.status}): ${out.slice(0, 400)}` }], isError: true };
+    }
+    return { content: [{ type: "text", text: out.split("\n").pop() || "delivered" }] };
+  },
+);
+
+server.tool(
+  "tele_read",
+  "Read the owner's Telegram messages that arrived since the last tele_read, and write the read stamp the tele gate requires.",
+  {
+    limit: z.number().int().min(1).max(100).optional().describe("how many of the newest unread messages to return (default 10)"),
+    all: z.boolean().optional().describe("return the whole inbox, ignoring the cursor"),
+  },
+  async ({ limit = 10, all = false }) => {
+    stampRead();
+    if (!existsSync(INBOX)) return { content: [{ type: "text", text: "(inbox empty)" }] };
+    const rows = readFileSync(INBOX, "utf8").split("\n").filter(Boolean).map((line) => {
+      try { const r = JSON.parse(line); return { ts: Number(r?.ts) || 0, from: String(r?.from ?? ""), text: String(r?.text ?? "") }; }
+      catch { return { ts: 0, from: "", text: line }; }
+    });
+    const cursor = readJson(CURSOR, { ts: 0 }).ts || 0;
+    const fresh = all ? rows : rows.filter((r) => r.ts > cursor);
+    const picked = fresh.slice(-limit);
+    if (fresh.length) writeJson(CURSOR, { ts: fresh[fresh.length - 1].ts, at: new Date().toISOString() });
+    const body = picked.length
+      ? picked.map((r) => `[${new Date(r.ts * 1000).toISOString().slice(11, 19)}] ${r.from}: ${r.text}`).join("\n")
+      : "(no new messages)";
+    return { content: [{ type: "text", text: `${body}\n\nunread now: ${Math.max(0, fresh.length - picked.length)}` }] };
+  },
+);
+
+await server.connect(await import(pathToFileURL("/home/roni/Roni_workspace/tool-call-compactor/node_modules/@modelcontextprotocol/sdk/dist/esm/server/stdio.js").href).then((m) => new m.StdioServerTransport()));
