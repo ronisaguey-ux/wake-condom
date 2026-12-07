@@ -32,6 +32,24 @@ import { request as httpRequest } from "node:http";
  *   3. ~/.config/wake-condom/config.json
  * A missing file means the defaults below — the tool is usable as-is.
  */
+/**
+ * A watcher is a TRIGGER, not a scheduled wake: it fires a budgeted wake when something
+ * happens. Two kinds, both owned by this process so there is one wake loop on the box:
+ *   inbox      — a JSONL inbox grew a line (Telegram wake)
+ *   condition  — a shell command exits 0 (disk, memory, a file appearing, a probe)
+ */
+interface WatchConfig {
+  name: string;
+  kind: "inbox" | "condition";
+  path?: string;
+  command?: string;
+  agent?: string;
+  message: string;
+  everySeconds?: number;
+  minGapSeconds?: number;
+  cooldownSeconds?: number;
+}
+
 interface WakeConfig {
   stateDir: string;
   defaultSessionFile: string;
@@ -43,6 +61,7 @@ interface WakeConfig {
   logMaxBytes: number;
   conditionTimeoutMs: number;
   agents: { workspaces: string[]; aliases: Record<string, string>; pinFiles: string[]; defaultName?: string };
+  watchers: WatchConfig[];
 }
 
 function defaultConfig(): WakeConfig {
@@ -57,6 +76,7 @@ function defaultConfig(): WakeConfig {
     logMaxBytes: 5 * 1024 * 1024,
     conditionTimeoutMs: 8000,
     agents: { workspaces: [], aliases: {}, pinFiles: ["state/session_id", "state/attach_session"], defaultName: "default" },
+    watchers: [],
   };
 }
 
@@ -78,6 +98,7 @@ export function loadConfig(): WakeConfig {
       ...raw,
       budget: { ...cfg.budget, ...(raw.budget || {}) },
       agents: { ...cfg.agents, ...(raw.agents || {}) },
+      watchers: Array.isArray(raw.watchers) ? raw.watchers : cfg.watchers,
     };
     if (process.env.WAKE_CONDOM_DIR) merged.stateDir = process.env.WAKE_CONDOM_DIR;
     return merged;
@@ -369,6 +390,74 @@ export function runTick(): { fired: Array<{ id: string; runs: number; status: st
   return { fired };
 }
 
+// ── Watchers ─────────────────────────────────────────────────────────────────
+const WATCH_STATE: string = join(STATE_DIR, "watchers.json");
+
+interface WatchState { [name: string]: { lastLine?: number; lastFire?: number } }
+function loadWatchState(): WatchState {
+  try { return JSON.parse(readFileSync(WATCH_STATE, "utf8")) as WatchState; } catch { return {}; }
+}
+function saveWatchState(state: WatchState): void {
+  mkdirSync(STATE_DIR, { recursive: true });
+  const temp = `${WATCH_STATE}.${process.pid}.tmp`;
+  writeFileSync(temp, JSON.stringify(state, null, 2) + "\n");
+  renameSync(temp, WATCH_STATE);
+}
+
+function fireWatcher(w: WatchConfig, detail: string): boolean {
+  const message = w.message.replace("{detail}", detail).slice(0, MAX_CHARS);
+  const target = w.agent ? resolveAgent(w.agent).session : resolveSession();
+  const result = sendPrompt(message, target);
+  log(`watcher ${w.name}: ${result.ok ? "fired" : "failed"} ${result.reason ?? ""} :: ${message.slice(0, 60)}`);
+  return result.ok;
+}
+
+export function runWatchTick(): { fired: string[] } {
+  const state = loadWatchState();
+  const t = now();
+  const fired: string[] = [];
+  let changed = false;
+  for (const w of CONFIG.watchers || []) {
+    const st = state[w.name] || {};
+    const gap = w.everySeconds ?? 15;
+    if (st.lastFire != null && t - st.lastFire < gap) continue;
+
+    if (w.kind === "inbox") {
+      if (!w.path) continue;
+      const file = w.path.replace(/^~/, homedir());
+      let lines: string[] = [];
+      try { lines = readFileSync(file, "utf8").split("\n").filter((l) => l.trim()); } catch { continue; }
+      const count = lines.length;
+      const last = st.lastLine ?? count; // first run adopts the current position
+      if (count <= last) { state[w.name] = { ...st, lastLine: count }; changed = true; continue; }
+      const lineNo = count;
+      const detail = String(lineNo);
+      const minGap = w.minGapSeconds ?? 20;
+      if (st.lastFire != null && t - st.lastFire < minGap) continue;
+      if (fireWatcher(w, detail)) {
+        state[w.name] = { lastLine: count, lastFire: t };
+        fired.push(w.name);
+      } else {
+        state[w.name] = { lastLine: last, lastFire: t };
+      }
+      changed = true;
+      continue;
+    }
+
+    if (w.kind === "condition") {
+      if (!w.command) continue;
+      const ok = spawnSync("/bin/bash", ["-lc", w.command], { timeout: COND_TIMEOUT, stdio: "ignore" }).status === 0;
+      if (!ok) continue;
+      const cd = w.cooldownSeconds ?? gap;
+      if (st.lastFire != null && t - st.lastFire < cd) continue;
+      if (fireWatcher(w, "")) { state[w.name] = { ...st, lastFire: t }; fired.push(w.name); }
+      changed = true;
+    }
+  }
+  if (changed) saveWatchState(state);
+  return { fired };
+}
+
 // ── MCP server (newline-delimited JSON-RPC over stdio) ───────────────────────
 interface ToolDef { name: string; description: string; inputSchema: Record<string, unknown> }
 type ToolResult = { content: Array<{ type: "text"; text: string }>; isError: boolean };
@@ -560,6 +649,16 @@ else if (cmd === "loop") {
   const go = (): void => { try { runTick(); } catch (e) { log(`tick error ${(e as Error).message}`); } };
   go();
   setInterval(go, TICK_MS);
+} else if (cmd === "watch") {
+  log(`watch loop tick=${TICK_MS}`);
+  const go = (): void => {
+    try { runTick(); } catch (e) { log(`scheduler error: ${(e as Error).message}`); }
+    try { runWatchTick(); } catch (e) { log(`watcher error: ${(e as Error).message}`); }
+  };
+  go();
+  setInterval(go, TICK_MS);
+} else if (cmd === "watch-tick") {
+  console.log(JSON.stringify(runWatchTick(), null, 2));
 } else if (cmd === "tick") {
   console.log(JSON.stringify(runTick(), null, 2));
 } else if (cmd === "list") {
