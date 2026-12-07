@@ -318,3 +318,323 @@ def _control_command(text):
             return ("resume_one", target)
     for pfx in ("/save-agy", "/save_agy", "/saveagy"):
         if low == pfx or low.startswith(pfx + " "):
+            note = t[len(pfx):].strip()
+            return ("save_agy", note)
+    for pfx in ("/save-claude", "/save_claude", "/saveclaude"):
+        if low == pfx or low.startswith(pfx + " "):
+            note = t[len(pfx):].strip()
+            return ("save_claude", note)
+    return None
+
+
+ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+
+
+def _run_control(kind, arg):
+    """Execute one control command and return the text to send back to the owner."""
+    if kind == "commands":
+        width = max(len(c) for c, _ in COMMAND_TABLE)
+        lines = ["COMMANDS", ""]
+        for name, desc in COMMAND_TABLE:
+            lines.append(f"{name:<{width}}  {desc}")
+        lines.append("")
+        lines.append("Anything else you type is sent to the agent as a message.")
+        return "\n".join(lines)
+    if kind == "save_agy":
+        try:
+            from agent_route import spawn_rescue_worker
+            return spawn_rescue_worker("agy", arg)
+        except Exception as exc:
+            return f"save_agy: failed — {exc}"
+    if kind == "save_claude":
+        try:
+            from agent_route import spawn_rescue_worker
+            return spawn_rescue_worker("claude", arg)
+        except Exception as exc:
+            return f"save_claude: failed — {exc}"
+    py = "/usr/bin/python3"
+    pause = "/home/roni-saguey/.local/bin/agent-pause.py"
+    status = "/home/roni-saguey/.local/bin/agent-status"
+    cmds = {
+        "status": [status],
+        "list": [py, pause, "list"],
+        "pause_all": [py, pause, "all", "--detach"],
+        "pause_agents": [py, pause, "agents"],
+        "pause_one": [py, pause, "one", arg or "gideon"],
+        "resume_all": [py, pause, "resume-all"],
+        "resume_agents": [py, pause, "resume-agents"],
+        "resume_one": [py, pause, "resume", arg or "gideon"],
+    }
+    cmd = cmds.get(kind)
+    if not cmd:
+        return "unknown command"
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=300, stdin=subprocess.DEVNULL)
+        out = ANSI.sub("", (r.stdout or "") + (("\n" + r.stderr) if r.returncode else ""))
+        out = out.strip() or f"{kind}: done (exit {r.returncode})"
+    except Exception as exc:  # noqa: BLE001 - a control command must never kill the poller
+        out = f"{kind}: failed — {exc}"
+    return out
+
+
+def _reply(chat_id, text):
+    """Send a control command's output back to the owner, chunked under Telegram's 4096 limit."""
+    for i in range(0, max(len(text), 1), 3800):
+        api("sendMessage", {"chat_id": chat_id, "text": text[i:i + 3800],
+                            "disable_web_page_preview": "true"})
+
+
+def _command_body(text):
+    """Return (command, body, hard) for a recognised command word, else None.
+
+    Whole-word match for the same reason `_interrupt_body` uses one: `/killed it` must not be
+    read as a kill with the message "ed it".
+    """
+    s = text.strip()
+    low = s.lower()
+    for cmd in KILL_CMDS:
+        if low.startswith(cmd) and (len(s) == len(cmd) or s[len(cmd)].isspace()):
+            return cmd, s[len(cmd):].strip(), True
+    for cmd in INTERRUPT_CMDS:
+        if low.startswith(cmd) and (len(s) == len(cmd) or s[len(cmd)].isspace()):
+            return cmd, s[len(cmd):].strip(), False
+    return None
+
+
+def _interrupt_body(text):
+    """Return the message with the command word stripped, or None if not a command.
+
+    ★ THE COMMAND MUST BE A WHOLE WORD. A plain `startswith` also matches
+    "/interrupted thing" and silently strips seven characters off an ordinary
+    message -- measured: it produced "ed thing". An urgent channel that mangles
+    a message it did not mean to claim is worse than one that ignores it, so the
+    command has to be followed by whitespace or the end of the line.
+    """
+    hit = _command_body(text)
+    return hit[1] if hit else None
+
+
+def _session_id():
+    """The opencode session this box wakes, from the same pointer oc_send.js uses."""
+    for p in (os.path.expanduser("~/.local/state/opencode/openbot_session"),):
+        try:
+            sid = open(p).read().strip()
+            if sid:
+                return sid
+        except Exception:
+            pass
+    return None
+
+
+def background_running_tools():
+    """Background the running tool call so a plain message is handled now.
+
+    Owner (2026-11-17): *"make regular messages background ur tool call and inject
+    my message"* -- the TUI's Ctrl-B, driven from the poller. `/interrupt` keeps its
+    kill semantics; this path never terminates anything. No session pointer means a
+    paused stack, which needs no backgrounding.
+    """
+    sid = _session_id()
+    if not sid:
+        return "no session pointer"
+    try:
+        return "ok background->%d" % _oc2_background(sid)
+    except Exception as e:
+        return "background->%s" % e
+
+
+def abort_generation():
+    """STOP THE MODEL'S CURRENT TURN AND ITS RUNNING TOOL — the step that makes an interrupt interrupt.
+
+    ★★★ CORRECTED 2026-09-30 AFTER MEASURING EACH ROUTE ON ITS OWN FRESH SESSION.
+
+    The owner's hint identified the answer: *"when i manually interupt u, i run escape twice"*.
+    Escape-Escape is the TUI's abort, and it is `POST /session/{id}/abort` (v1) -- NOT the v2
+    interrupt this function used to call.
+
+    Isolated test (/tmp/opencode/abort_iso.py): a throwaway session runs `sleep 150` as a real
+    tool, then ONE endpoint is hit, and the sleep pid is re-checked:
+
+        POST /session/{id}/abort            -> 200 "true"   sleep DEAD      ✅ kills the tool
+        POST /api/session/{id}/interrupt    -> 204           sleep ALIVE     ❌ generation only
+        POST /tui/execute-command           -> 200 "true"    sleep ALIVE     ❌ no effect headless
+             {command: session.interrupt}
+
+    ⇒ The v2 interrupt stops *generation* but leaves the running TOOL alive, so the tool slot
+    stays occupied and the wake JOINS THE QUEUE -- exactly what the owner reported twice
+    (*"ur test message went in queue"*). The v1 abort ends the whole turn including the child
+    process, which is the behaviour the manual Escape-Escape gives.
+
+    ⚠️ A 200 is NOT the evidence -- the sleep process dying is. Both v1 and /tui returned 200 on
+    paths where nothing happened, so this is verified by re-reading the process table, never by
+    the status code. Same rule as the `--steer` no-op: a status code proves nothing here.
+    """
+    import urllib.request
+    sid = _session_id()
+    if not sid:
+        return "no session pointer"
+    try:
+        return "ok interrupt->%d" % _oc2_abort(sid)
+    except Exception as e:
+        return "interrupt->%s" % e
+
+
+def fire_plain_wake(rec):
+    """Wake the session NOW for a plain owner message (owner, 2026-12-07).
+
+    The old path only wrote the inbox line and let oc_wake_watch.sh notice it 5-300 s
+    later; while a turn was running the wake queued behind it, and an owner message
+    sat unanswered for 20 minutes. Now the poller stops the current *generation*
+    (v2 interrupt kills text generation, not the running tool - measured, see
+    _interrupt_turn), then sends one short raw wake so the agent reads the inbox at
+    the very next step. Text stays far under the 200-token wake budget.
+    """
+    import subprocess
+    sid = _session_id()
+    if not sid:
+        return "no session pointer"
+    tid = rec.get("ts") or ""
+    line_no = ""
+    try:
+        with open(INBOX_FILE) as fh:
+            line_no = str(sum(1 for _ in fh))
+    except Exception:
+        pass
+    wake = f"OWNER — read inbox line {line_no} now, ack on tele, then act. (ts {tid})"
+    # Owner (2026-12-07: "/interrupt no"): never abort a running turn for a plain message.
+    # The wake queues at the next tool boundary; the inbox line is already durable.
+    try:
+        r = subprocess.run([BUN, OC_SEND, wake, "--session", sid, "--async", "--raw"],
+                           capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL)
+        return "wake attempted" if r.returncode == 0 else f"wake rc={r.returncode}"
+    except Exception as e:
+        return f"wake failed: {e}"
+
+
+def fire_interrupt(body, hard=False):
+    """Priority wake for an urgent message. Never raises: a failure here must not
+    take the poller down, because the poller is the only thing receiving Telegram.
+
+    `hard=True` is the `/kill` path -- SIGKILL with no grace, and the wake says so.
+    """
+    import subprocess
+    try:
+        with open(INTERRUPT_FILE, "w") as f:
+            f.write(body or "(no text — read the inbox)")
+    except Exception as e:
+        print(f"[tele] interrupt file write failed: {e}", flush=True)
+    # Bypass the burst cooldown so the watcher is not suppressed.
+    try:
+        with open(COOLDOWN_FILE, "w") as f:
+            f.write("0")
+    except Exception as e:
+        print(f"[tele] cooldown clear failed: {e}", flush=True)
+    # 1. free the tool slot, 2. end the turn. BOTH, in this order -- see abort_generation().
+    # On an explicit interrupt or kill, min_age_s is 0 so blocking sleeps/commands die immediately.
+    killed = sweep_running_commands(min_age_s=0, hard=hard)
+    gen = abort_generation()
+    # Own wake, carrying the content. Truncated: a long body does not survive
+    # session.prompt, and a short signal that always arrives beats a long one
+    # that sometimes does not.
+    head = (body or "").replace("\n", " ")[:400]
+    extra = ""
+    if killed:
+        # ★ "paused" WAS A LIE AND IS GONE. These processes are TERMINATED, not suspended --
+        # SIGTERM then SIGKILL. Calling it "paused" described a behaviour the code does not have.
+        extra = " [killed %d running command(s)]" % len(killed)
+    if gen.startswith("ok"):
+        extra += " [turn aborted]"
+    # ★ BARE INTERRUPT = STOP ONLY (owner, 2026-10-16: "make it so a plain interrupt
+    # interrupts u and doesnt let u continue"). Aborting the turn is not enough on its
+    # own: this function's own wake below was delivered straight into the session, so
+    # every "pause" immediately became a resume. With no body there is nothing the
+    # agent is being asked to do, so the correct action is to stop and stay stopped.
+    if not head:
+        print("[tele] INTERRUPT (no text) — turn aborted, NOT woken", flush=True)
+        try:
+            with open(os.environ.get("OC_WAKE_LOG",
+                                   os.path.expanduser("~/.local/share/opencode/wake_delivery.log")), "a") as f:
+                f.write(f"{time.strftime('%F %T')} {'KILL' if hard else 'INTERRUPT'} bare — stopped, no wake "
+                        f"killed={len(killed)} gen={gen}\n")
+        except Exception:
+            pass
+        return
+    # ★ NO MESSAGE TEXT IN THE WAKE (owner, 2026-10-24: "change all the tele interupts to not
+    # show the message I sent, only the file path to read my message, so it forces u to never be
+    # lazy and read the full thing"). A 400-char snippet invites answering the snippet; the path
+    # forces the whole message to be read. The file is written before this point, so the wake can
+    # never point at nothing.
+    prefix = "⚡⚡⚡ KILL" if hard else "⚡⚡ INTERRUPT"
+    wake = (f"{OWNER_ACK}\n{prefix}{extra} — read {INTERRUPT_FILE} first, ack on tele."
+            f"\ninbox: {INBOX_FILE or '(no scope)'}")
+    try:
+        r = subprocess.run([BUN, OC_SEND, wake, "--async"], capture_output=True,
+                           text=True, timeout=30, stdin=subprocess.DEVNULL)
+        ok = "attempted" if r.returncode == 0 else f"rc={r.returncode}"
+        print(f"[tele] {'KILL' if hard else 'INTERRUPT'} wake {ok}: {body[:70]}", flush=True)
+        with open(os.environ.get("OC_WAKE_LOG",
+                               os.path.expanduser("~/.local/share/opencode/wake_delivery.log")), "a") as f:
+            f.write(f"{time.strftime('%F %T')} {'KILL' if hard else 'INTERRUPT'} wake {ok} "
+                    f"killed={len(killed)} gen={gen} :: {body[:120]}\n")
+    except Exception as e:
+        print(f"[tele] interrupt wake failed: {e}", flush=True)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# BACKGROUND-THE-RUNNING-COMMAND (owner, 2026-09-30)
+#
+# Owner: *"make it so when I run interupt it backgrounds whatever command ur
+# running and forces u to answer the imbox"*.
+#
+# ★ WHY THIS IS NEEDED. A queued wake already lands MID-TURN at the next tool
+# boundary (measured 2026-09-30). But a tool that is still EXECUTING blocks that
+# boundary: `sleep 120` or a long `pytest` means the interrupt sits unread for
+# as long as the command runs. So an urgent interrupt has to end the blocking
+# command, which is what "background" means in effect.
+#
+# ★ HOW THE PROCESS IS FOUND. A running shell tool is a direct child of the
+# opencode serve process with argv starting `/bin/bash -c <command>` -- verified
+# on this box by listing the serve's children while a command was live.
+#
+# ★ TWO SAFETY RULES, because this terminates work:
+#   1. AN AGE THRESHOLD. A command younger than INTERRUPT_MIN_AGE_S is left
+#      alone: terminating something that is about to finish on its own is pure
+#      loss, and an interrupt that arrives during a fast command does not need
+#      to -- the tool boundary is seconds away.
+#   2. A DENY LIST. The serve's long-lived children (the MCP servers) match the
+#      child-of-serve pattern but are not tool calls. Killing them would take
+#      out infrastructure to deliver a message.
+# SIGTERM first so a well-behaved command cleans up, then SIGKILL. Every kill is
+# logged, because a command terminated by an interrupt must be visibly
+# terminated rather than silently vanishing.
+# ─────────────────────────────────────────────────────────────────────────────
+INTERRUPT_MIN_AGE_S = int(os.getenv("INTERRUPT_MIN_AGE_S", "10"))
+# argv fragments that identify the EXECUTABLE of an infrastructure process, never a
+# tool call that merely mentions one.
+#
+# ★ MEASURED FALSE POSITIVE, AND IT WAS IN MY OWN FIX. Matching these against the
+# whole command line excluded the very process running the sweep: a command reading
+# `tele_poller.py` contains the string "tele_poller" and was skipped as infrastructure.
+# The same trap would silently protect `grep mcp config.json` or any command that
+# mentions a denied word -- i.e. an interrupt could not break through exactly the
+# commands most likely to be long. The markers are therefore matched ONLY against the
+# command actually being executed (the first token after `bash -c`), so identity is
+# what is compared, not phrasing.
+_INFRA_MARKERS = ("tcc.js", "antigravity-bridge", "mcp-server", "compactor",
+                  "oc_send.js", "tele_poller.py")
+
+# Known long-lived children of the serve, resolved once at import so the check does
+# not depend on matching a string that a future rename could break.
+_KNOWN_INFRA_PIDS = set()
+
+
+def _serve_pid():
+    try:
+        p = os.path.expanduser("~/.local/state/opencode/service.json")
+        if os.path.exists(p):
+            with open(p) as f:
+                d = json.load(f)
+                pid = d.get("pid")
+                if pid and os.path.exists(f"/proc/{pid}"):
+                    return int(pid)
+    except Exception:
