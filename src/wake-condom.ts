@@ -318,3 +318,189 @@ const TOOLS: ToolDef[] = [
         status: { type: "string" }, agent_message: { type: "boolean" },
       },
       required: ["id"],
+    },
+  },
+  { name: "wake_agents", description: "List every agent a wake can target and the pinned session it resolves to.", inputSchema: { type: "object", properties: {} } },
+  {
+    name: "wake_send",
+    description: "Send a budgeted wake to an agent NOW without scheduling it (hand-off/ping).",
+    inputSchema: { type: "object", properties: { message: { type: "string" }, agent: { type: "string" }, session: { type: "string" }, agent_message: { type: "boolean" } }, required: ["message"] },
+  },
+  { name: "wake_check", description: "Check a message against the budget without creating anything.", inputSchema: { type: "object", properties: { message: { type: "string" }, agent_message: { type: "boolean" } }, required: ["message"] } },
+];
+
+const ok = (payload: unknown): ToolResult => ({ content: [{ type: "text", text: JSON.stringify(payload, null, 2) }], isError: false });
+const err = (m: string): ToolResult => ({ content: [{ type: "text", text: `error: ${m}` }], isError: true });
+
+function handleTool(name: string, args: WakeInput & { id?: string; status?: string; limit?: number }): ToolResult {
+  const data = load();
+  switch (name) {
+    case "wake_create": {
+      try {
+        if (data.wakes.filter((x) => x.status === "active").length >= MAX_WAKES) return err(`wake limit reached (${MAX_WAKES} active)`);
+        const w = buildWake(args);
+        data.wakes.push(w);
+        save(data);
+        log(`created ${w.id} tokens=${w.tokens} repeat=${w.repeat} agent=${w.agent ?? "-"}`);
+        return ok({ ok: true, id: w.id, tokens: w.tokens, wake: w });
+      } catch (e) { return err((e as Error).message); }
+    }
+    case "wake_list": {
+      let rows = data.wakes;
+      if (args.status) rows = rows.filter((w) => w.status === args.status);
+      rows = rows.slice(-(Number(args.limit) || 50));
+      return ok({ count: rows.length, wakes: rows });
+    }
+    case "wake_cancel": {
+      const w = data.wakes.find((x) => x.id === args.id);
+      if (!w) return err(`no wake ${args.id}`);
+      w.status = "cancelled"; save(data);
+      return ok({ ok: true, id: w.id, status: w.status });
+    }
+    case "wake_run": {
+      const w = data.wakes.find((x) => x.id === args.id);
+      if (!w) return err(`no wake ${args.id}`);
+      const r = fire(w);
+      if (r.ok) { w.runs += 1; w.last_run_at = now(); }
+      save(data);
+      return r.ok ? ok({ ok: true, id: w.id, runs: w.runs }) : err(String(r.reason));
+    }
+    case "wake_update": {
+      const w = data.wakes.find((x) => x.id === args.id);
+      if (!w) return err(`no wake ${args.id}`);
+      try {
+        if (args.message != null) {
+          const tokens = countTokens(args.message);
+          const cap = (args.agent_message ?? w.agent_message) ? MAX_TOKENS_AGENT : MAX_TOKENS;
+          if (tokens > cap) throw new Error(`wake message is ${tokens} tokens; limit is ${cap}`);
+          w.message = String(args.message); w.tokens = tokens;
+          w.agent_message = Boolean(args.agent_message ?? w.agent_message);
+        }
+        if (args.at != null) {
+          const v = /^\d+(\.\d+)?$/.test(String(args.at)) ? Number(args.at) : Date.parse(String(args.at)) / 1000;
+          if (!Number.isFinite(v)) throw new Error("bad at");
+          w.at = v;
+        }
+        if (args.condition !== undefined) w.condition = args.condition ? String(args.condition) : null;
+        if (args.every_seconds != null) w.every_seconds = Number(args.every_seconds);
+        if (args.repeat != null) w.repeat = String(args.repeat) as Repeat;
+        if (args.count != null) w.count = Number(args.count);
+        if (args.status != null) w.status = String(args.status) as Wake["status"];
+        save(data);
+        return ok({ ok: true, wake: w });
+      } catch (e) { return err((e as Error).message); }
+    }
+    case "wake_agents": {
+      const pins = agentPins();
+      return ok({ agents: Object.entries(pins).map(([agent, session]) => ({ agent, session })) });
+    }
+    case "wake_send": {
+      try {
+        const w = buildWake({ ...args, after_seconds: 0, repeat: "once" });
+        const r = fire(w);
+        log(`send ${w.session} ok=${r.ok} tokens=${w.tokens}`);
+        return r.ok ? ok({ ok: true, session: w.session, agent: w.agent, tokens: w.tokens }) : err(String(r.reason));
+      } catch (e) { return err((e as Error).message); }
+    }
+    case "wake_check": {
+      const m = String(args.message ?? "");
+      const tokens = countTokens(m);
+      const cap = args.agent_message ? MAX_TOKENS_AGENT : MAX_TOKENS;
+      const ccap = args.agent_message ? MAX_CHARS_AGENT : MAX_CHARS;
+      return ok({ tokens, limit: cap, ok: tokens <= cap && [...m].length <= ccap, chars: [...m].length, agent_message: Boolean(args.agent_message) });
+    }
+    default:
+      return err(`unknown tool ${name}`);
+  }
+}
+
+function send(msg: unknown): void { process.stdout.write(JSON.stringify(msg) + "\n"); }
+
+function startMcp(): void {
+  let buf = "";
+  process.stdin.setEncoding("utf8");
+  process.stdin.on("data", (chunk: string) => {
+    buf += chunk;
+    let nl: number;
+    while ((nl = buf.indexOf("\n")) >= 0) {
+      const line = buf.slice(0, nl).trim();
+      buf = buf.slice(nl + 1);
+      if (!line) continue;
+      let msg: { id?: string | number | null; method?: string; params?: Record<string, unknown> };
+      try { msg = JSON.parse(line); } catch { continue; }
+      const { id, method, params } = msg;
+      if (method === "initialize") {
+        send({ jsonrpc: "2.0", id, result: {
+          protocolVersion: (params?.protocolVersion as string) ?? "2024-11-05",
+          capabilities: { tools: {} },
+          serverInfo: { name: "wake-condom", version: "1.1.0" },
+        } });
+        continue;
+      }
+      if (method === "notifications/initialized" || method === "initialized") continue;
+      if (method === "ping") { send({ jsonrpc: "2.0", id, result: {} }); continue; }
+      if (method === "tools/list") { send({ jsonrpc: "2.0", id, result: { tools: TOOLS } }); continue; }
+      if (method === "tools/call") {
+        try {
+          send({ jsonrpc: "2.0", id, result: handleTool(String(params?.name), (params?.arguments ?? {}) as WakeInput) });
+        } catch (e) {
+          send({ jsonrpc: "2.0", id, result: err((e as Error).message) });
+        }
+        continue;
+      }
+      if (id != null) send({ jsonrpc: "2.0", id, error: { code: -32601, message: `unknown method ${method}` } });
+    }
+  });
+  process.stdin.on("end", () => process.exit(0));
+  log("mcp started");
+}
+
+// ── CLI ───────────────────────────────────────────────────────────────────────
+function parseFlags(args: string[]): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (let i = 0; i < args.length; i += 2) out[args[i].replace(/^--/, "")] = args[i + 1];
+  return out;
+}
+function flagBool(v: string | undefined, name: string): boolean {
+  return v === "1" || v === "true" || v === String(true) || (v === undefined && process.argv.includes(`--${name}`));
+}
+
+const [cmd, ...rest] = process.argv.slice(2);
+if (cmd === "serve") startMcp();
+else if (cmd === "loop") {
+  log(`loop tick=${TICK_MS}`);
+  const go = (): void => { try { runTick(); } catch (e) { log(`tick error ${(e as Error).message}`); } };
+  go();
+  setInterval(go, TICK_MS);
+} else if (cmd === "tick") {
+  console.log(JSON.stringify(runTick(), null, 2));
+} else if (cmd === "list") {
+  console.log(JSON.stringify(load().wakes, null, 2));
+} else if (cmd === "agents") {
+  console.log(JSON.stringify(agentPins(), null, 2));
+} else if (cmd === "create" || cmd === "send") {
+  const f = parseFlags(rest);
+  try {
+    const w = buildWake({
+      message: f.message, title: f.title, at: f.at,
+      after_seconds: cmd === "send" ? 0 : f.after,
+      condition: f.condition, every_seconds: f.every, repeat: cmd === "send" ? "once" : (f.repeat as string | undefined),
+      count: f.count, session: f.session, agent: f.agent,
+      agent_message: flagBool(f.agent_message ?? f["agent-message"], "agent-message"),
+    });
+    if (cmd === "create") {
+      const d = load(); d.wakes.push(w); save(d);
+      console.log(JSON.stringify({ ok: true, id: w.id, tokens: w.tokens, agent: w.agent, session: w.session }, null, 2));
+    } else {
+      const r = fire(w);
+      console.log(JSON.stringify({ ok: r.ok, session: w.session, agent: w.agent, tokens: w.tokens, reason: r.reason ?? null }, null, 2));
+      if (!r.ok) process.exit(1);
+    }
+  } catch (e) {
+    console.error(`wake-condom: ${(e as Error).message}`);
+    process.exit(1);
+  }
+} else {
+  console.error("usage: wake-condom serve|loop|tick|list|agents|create --message ...|send --agent X --message ...");
+  process.exit(2);
+}
