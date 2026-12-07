@@ -37,7 +37,18 @@ condition shells are bounded by an 8 s timeout.
 | `wake_list` | list wakes, optional `status` filter |
 | `wake_cancel` | cancel by id (record kept) |
 | `wake_run` | fire now |
-| `wake_check` | check a message against the 200-token budget |
+| `wake_update` | change message/schedule/repeat/status of an existing wake |
+| `wake_agents` | list every agent a wake can target and the session it resolves to |
+| `wake_send` | send a budgeted wake to an agent NOW (hand-off/ping) |
+| `wake_check` | check a message against the budget |
+
+Wake targets: pass `agent: "felicity"` (aliases: felicity, dave, rory/mick, mrkrabs,
+george, gary, frank, jimmy, roz, shrek, gideon) or an explicit `session`. The agent's
+own pinned session is re-read on every send.
+
+Consolidated callers: `wake-gideon` is now a shim, `agent-diaries` and `night-loop`
+send through `wake-condom send`, so every automated wake is budget-checked in one
+place. `mg_ag` stays as the agent message bus.
 
 Registered in the tool-call compactor as `mcp.wake-condom`, group `wake`.
 
