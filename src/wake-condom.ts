@@ -508,8 +508,8 @@ else if (cmd === "loop") {
   console.log(JSON.stringify(agentPins(), null, 2));
 } else if (cmd === "prompt") {
   // Compatibility surface for the old oc_send.js callers: text, --session, --steer.
-  const f = parseFlags(rest);
-  const text = (rest[0] && !rest[0].startsWith("--")) ? rest[0] : (f.message || "");
+  const text = (rest[0] && !rest[0].startsWith("--")) ? rest[0] : "";
+  const f = parseFlags(text ? rest.slice(1) : rest);
   const session = f.session || resolveSession();
   const trimmed = [...String(text)].slice(0, 800).join("");
   const r = sendPrompt(trimmed, session, rest.includes("--steer") ? "steer" : "queue");
