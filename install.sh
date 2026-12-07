@@ -8,7 +8,7 @@ mkdir -p "$BIN" "$HOME/.config/systemd/user"
 ln -sfn "$R/dist/wake-condom.js" "$BIN/wake-condom"
 chmod +x "$R/dist/wake-condom.js"
 
-sed "s#^ExecStart=.*#ExecStart=$NODE $R/dist/wake-condom.js loop#" "$R/systemd/wake-condom.service" \
+sed -e "s#@NODE@#$NODE#" -e "s#@ROOT@#$R#" "$R/systemd/wake-condom.service" \
   > "$HOME/.config/systemd/user/wake-condom.service"
 systemctl --user daemon-reload
 systemctl --user enable --now wake-condom.service
