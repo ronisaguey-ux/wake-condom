@@ -404,8 +404,11 @@ function saveWatchState(state: WatchState): void {
   renameSync(temp, WATCH_STATE);
 }
 
-function fireWatcher(w: WatchConfig, detail: string): boolean {
-  const message = w.message.replace("{detail}", detail).slice(0, MAX_CHARS);
+function fireWatcher(w: WatchConfig, detail: string, printed?: string): boolean {
+  // A condition probe may print the wake text itself (dynamic content: a ticket title,
+  // memory numbers). Its stdout wins over the configured template, still under budget.
+  const template = printed && printed.trim() ? printed.trim() : w.message;
+  const message = template.replace("{detail}", detail).slice(0, MAX_CHARS);
   const target = w.agent ? resolveAgent(w.agent).session : resolveSession();
   const result = sendPrompt(message, target);
   log(`watcher ${w.name}: ${result.ok ? "fired" : "failed"} ${result.reason ?? ""} :: ${message.slice(0, 60)}`);
@@ -446,11 +449,11 @@ export function runWatchTick(): { fired: string[] } {
 
     if (w.kind === "condition") {
       if (!w.command) continue;
-      const ok = spawnSync("/bin/bash", ["-lc", w.command], { timeout: COND_TIMEOUT, stdio: "ignore" }).status === 0;
-      if (!ok) continue;
+      const probe = spawnSync("/bin/bash", ["-lc", w.command], { timeout: COND_TIMEOUT, encoding: "utf8" });
+      if (probe.status !== 0) continue;
       const cd = w.cooldownSeconds ?? gap;
       if (st.lastFire != null && t - st.lastFire < cd) continue;
-      if (fireWatcher(w, "")) { state[w.name] = { ...st, lastFire: t }; fired.push(w.name); }
+      if (fireWatcher(w, "", probe.stdout || "")) { state[w.name] = { ...st, lastFire: t }; fired.push(w.name); }
       changed = true;
     }
   }
