@@ -1,0 +1,63 @@
+#!/usr/bin/env bash
+# tele-scope — the ONE place that decides where an agent's tele state lives.
+#
+# Owner, 2026-11-30: "make EVERYTHING session scoped". Every path the tele
+# plumbing used was global (/tmp/clone_inbox.jsonl, /tmp/oc_interrupt.txt,
+# ~/.local/share/opencode/wake.{line,lock,last,pending}, tele-gate.json), and
+# every agent on this box shares one HOME and one opencode server. A global path
+# is therefore a message bus between agents: Felicity's session read Gideon's
+# inbox and acted on his owner messages.
+#
+# A session's state now lives under the session id that owns it:
+#   ~/.local/state/opencode/sessions/<sessionID>/{inbox.jsonl,interrupt.txt,
+#       wake.line,wake.lock,wake.last,wake.pending,tele-gate.json}
+#
+# Usage:  tele-scope            # print the directory (creates it)
+#         tele-scope --sid SID  # resolve for an explicit session
+#         tele-scope --key NAME # print one file inside it
+set -u
+
+SID="${OC2_SESSION:-}"
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --sid) SID="${2:-}"; shift 2 ;;
+    --key) KEY="${2:-}"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+
+# Turn id first, then the WORKSPACE the command was launched from, and only then the global
+# pin. Owner (2026-12-04): Felicity's replies stamped Gideon's gate because every subprocess on
+# this box fell through to ~/.local/state/opencode/openbot_session, so her send never unlocked
+# HER turn and the gate re-locked her after every reply.
+# $HOME carries Gideon's own stale pointer; only a real workspace may speak for the caller.
+if [ -z "${SID:-}" ] && [ "$PWD" != "$HOME" ]; then
+  d="$PWD"
+  while [ -n "$d" ] && [ "$d" != "/" ]; do
+    for f in "$d/state/session_id" "$d/state/attach_session"; do
+      if [ -f "$f" ]; then
+        cand=$(tr -d '[:space:]' < "$f" 2>/dev/null)
+        [ -n "$cand" ] && SID="$cand" && break 2
+      fi
+    done
+    d=$(dirname "$d")
+  done
+fi
+if [ -z "${SID:-}" ]; then
+  for pin in "${OC2_PIN:-}" "$HOME/.local/state/opencode/openbot_session"; do
+    [ -n "$pin" ] && [ -f "$pin" ] || continue
+    SID=$(tr -d '[:space:]' < "$pin" 2>/dev/null)
+    [ -n "$SID" ] && break
+  done
+fi
+# No session, no tele state. Never fall back to a shared path: that fallback is
+# exactly how one agent read another's messages.
+[ -n "${SID:-}" ] || { echo "tele-scope: no session id" >&2; exit 1; }
+
+DIR="$HOME/.local/state/opencode/sessions/$SID"
+mkdir -p "$DIR" || exit 1
+if [ -n "${KEY:-}" ]; then
+  echo "$DIR/$KEY"
+else
+  echo "$DIR"
+fi
