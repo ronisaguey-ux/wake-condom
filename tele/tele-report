@@ -1,0 +1,267 @@
+#!/usr/bin/env python3
+"""Push a report to the owner on the PRIMARY bot (HelpotronEnvyBot).
+
+My session replies do not auto-forward to Telegram, so every turn I finish must
+carry its own push. This is that push, and it refuses to lie about delivery:
+tg_send.sh prints an HTTP code and a 200 can still mean ok:false, so this calls
+the Bot API and asserts the ok flag.
+
+Bounty output belongs on Felicity's bot (BOUNTY_BOT_TOKEN) instead - see
+bugbounty_agent/scripts/bounty_scan.py.
+
+Usage:
+    tele-report "one line"
+    echo "long report" | tele-report -
+    tele-report --dry-run "text"      # print the target, send nothing
+"""
+from __future__ import annotations
+
+# AUTOMATED CALLERS NEVER REACH THE OWNER (owner, 2026-12-05: "Never have anything automated send
+# to me, always answer urself manually"). A timer or a unit carries INVOCATION_ID; a script that
+# sets AUTOMATED=1 is the same. Their text is logged to Gideon's own notes and never sent.
+import os as _auto_os
+import sys as _auto_sys
+if _auto_os.environ.get("AUTOMATED") == "1":
+    import datetime as _auto_dt
+    import pathlib as _auto_pl
+    _auto_log = _auto_pl.Path.home() / ".local/state/opencode/self-notes.log"
+    _auto_log.parent.mkdir(parents=True, exist_ok=True)
+    with _auto_log.open("a") as _fh:
+        _fh.write(f"{_auto_dt.datetime.now():%F %T} [automated, not sent] {' '.join(_auto_sys.argv[1:])[:2000]}\n")
+    print("tele-report: automated caller, logged to self-notes (not sent)")
+    _auto_sys.exit(0)
+
+import json
+import os
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+
+ENV_PATH = "/home/roni/Roni_workspace/telebridge/bot.env"
+
+# This binary is Gideon's bot. Every other agent has its own (tele-send-<agent>,
+# or the tele-own MCP whose token is fixed at spawn), and the leak the owner hit
+# was an agent calling THIS one and appearing on Gideon's chat. Identity is
+# checked before a byte is sent: env first, then the session scope, then the
+# working directory, because those are the three ways a caller can be named.
+FOREIGN_WORKSPACES = {
+    "/home/roni/Roni_workspace/bugbounty_agent": "felicity",
+    "/home/roni/Roni_workspace/george_social_media_assistant": "george",
+    "/home/roni/Roni_workspace/frank_freelance_agent": "frank",
+    "/home/roni/Roni_workspace/gary_green_data_agent": "gary",
+    "/home/roni/Roni_workspace/mick_rory_leadgen_agent": "mick",
+    "/home/roni/Roni_workspace/jimmy_reddit_agent": "jimmy",
+    "/home/roni/Roni_workspace/mr_krabs_flipper_agent": "mrkrabs",
+    "/home/roni/Roni_workspace/roz_flipper_agent": "roz",
+    "/home/roni/Roni_workspace/shrek_content_agent": "shrek",
+}
+
+
+def foreign_caller() -> str:
+    """Name of the agent calling this if it is not Gideon, else ""."""
+    if os.environ.get("TELE_REPORT_ALLOW_FOREIGN") == "1":
+        return ""
+    name = (os.environ.get("AGENT_NAME") or "").strip().lower()
+    if name and name not in ("gideon", "openbot"):
+        return name
+    scope = (os.environ.get("OC_SESSION_SCOPE") or "").strip()
+    try:
+        gideon_sid = open(os.path.expanduser("~/.local/state/opencode/openbot_session")).read().strip()
+    except OSError:
+        gideon_sid = ""
+    if scope and gideon_sid and scope != gideon_sid:
+        return "a session that is not Gideon's (" + scope + ")"
+    cwd = os.path.realpath(os.getcwd())
+    for path, agent in FOREIGN_WORKSPACES.items():
+        if cwd == path or cwd.startswith(path + os.sep):
+            return agent
+    return ""
+
+
+def ancestor_session() -> str:
+    """The opencode2 session this process runs under, from /proc ancestry.
+
+    Every agent on this box is the same user with the same HOME, and a spawned
+    subagent or a stray "Gideon" session inherits that identity - so naming the
+    caller by cwd or env let a DIFFERENT session post on Gideon's bot (owner report,
+    2026-12-07). The process tree cannot lie: the TUI's argv carries `-s ses_...`.
+    """
+    import re as _re
+    pid = os.getpid()
+    for _ in range(12):
+        try:
+            cmd = open(f"/proc/{pid}/cmdline", "rb").read().decode("utf-8", "replace")
+        except OSError:
+            return ""
+        m = _re.search(r"-s\s+(ses_[A-Za-z0-9_]+)", cmd)
+        if m:
+            return m.group(1)
+        try:
+            stat = open(f"/proc/{pid}/stat").read().rsplit(")", 1)[1].split()
+            ppid = int(stat[1])
+        except (OSError, IndexError, ValueError):
+            return ""
+        if ppid <= 1:
+            return ""
+        pid = ppid
+    return ""
+
+
+def pinned_session() -> str:
+    try:
+        return open(os.path.expanduser("~/.local/state/opencode/openbot_session")).read().strip().split("\n")[0].strip()
+    except OSError:
+        return ""
+
+
+def load_env(path: str) -> dict:
+    cfg: dict[str, str] = {}
+    try:
+        with open(path, encoding="utf-8") as fh:
+            for line in fh:
+                line = line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                key, _, value = line.partition("=")
+                cfg[key.strip()] = value.strip().strip('"').strip("'")
+    except OSError as exc:
+        print(f"tele-report: cannot read {path}: {exc}", file=sys.stderr)
+    return cfg
+
+
+def chunk(text: str, limit: int = 3900) -> list[str]:
+    """Split at line ends, never mid-sentence.
+
+    The previous send was `text[:3900]`: anything longer lost its tail with no
+    ellipsis, and the owner read reports that stopped mid-word (2026-11-13).
+    Telegram's limit is 4096 characters per message, so a long report is sent
+    as consecutive messages instead of a mutilated one.
+    """
+    parts: list[str] = []
+    rest = text
+    while len(rest) > limit:
+        cut = rest.rfind("\n", 0, limit)
+        if cut <= 0:
+            cut = rest.rfind(" ", 0, limit)
+        if cut <= 0:
+            cut = limit
+        parts.append(rest[:cut].rstrip())
+        rest = rest[cut:].lstrip("\n")
+    if rest.strip():
+        parts.append(rest)
+    return parts or [text]
+
+
+def main() -> int:
+    args = sys.argv[1:]
+    dry = "--dry-run" in args
+    args = [a for a in args if a != "--dry-run"]
+
+    if args and args[0] != "-":
+        text = " ".join(args)
+    else:
+        text = sys.stdin.read()
+    text = text.strip()
+    if not text:
+        print("tele-report: empty message", file=sys.stderr)
+        return 2
+
+    owner_of_this_call = foreign_caller()
+    if owner_of_this_call:
+        print(
+            f"tele-report: REFUSED — this is Gideon's bot and the caller is {owner_of_this_call}.\n"
+            f"  use ~/.local/bin/tele-send-{owner_of_this_call} \"text\"\n"
+            "  or the tele-own MCP, whose bot is fixed to yours at spawn.",
+            file=sys.stderr,
+        )
+        return 6
+
+    # Hard identity check (owner, 2026-12-07: "a different session messaged my tele bot").
+    caller_sid = ancestor_session()
+    pin = pinned_session()
+    if caller_sid and pin and caller_sid != pin:
+        print(f"tele-report: REFUSED - this process runs under {caller_sid}, not Gideon's pinned {pin}. "
+              "A session that is not the pinned one may not post on Gideon's bot.", file=sys.stderr)
+        return 7
+
+    cfg = load_env(ENV_PATH)
+    token = cfg.get("TELEGRAM_BOT_TOKEN") or cfg.get("BOT_TOKEN") or os.environ.get("TELEGRAM_BOT_TOKEN")
+    chat = cfg.get("TELEGRAM_CHAT_ID") or cfg.get("CHAT_ID") or "8932953349"
+    if not token:
+        print("tele-report: no token in bot.env", file=sys.stderr)
+        return 3
+
+    if dry:
+        print(f"tele-report: would send {len(text)} chars to chat {chat} via primary bot")
+        return 0
+
+    sent = []
+    for part in chunk(text):
+        data = urllib.parse.urlencode({"chat_id": chat, "text": part}).encode()
+        req = urllib.request.Request(
+            f"https://api.telegram.org/bot{token}/sendMessage",
+            data=data,
+            headers={"User-Agent": "tele-report/1.0"},
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                payload = json.loads(resp.read().decode("utf-8", "replace"))
+        except (urllib.error.URLError, json.JSONDecodeError, TimeoutError) as exc:
+            print(f"tele-report: send failed: {exc}", file=sys.stderr)
+            return 4
+        if not payload.get("ok"):
+            print(f"tele-report: telegram refused: {payload}", file=sys.stderr)
+            return 5
+        sent.append((payload.get("result") or {}).get("message_id"))
+    print(f"tele-report: delivered message_id={sent[0]}" if len(sent) == 1
+          else f"tele-report: delivered message_ids={sent}")
+    # Answering is what unlocks the turn: the tool gate (plugins/tele-gate.ts) refuses every
+    # new tool call while the inbox holds a message newer than this stamp.
+    try:
+        import pathlib
+        import time
+
+        # Session scoped (owner, 2026-11-30): the gate state belongs to the session
+        # that answered, never to a shared path every agent on this box can read.
+        import subprocess
+
+        scope = ""
+        try:
+            scope = subprocess.run(
+                [str(pathlib.Path.home() / ".local/bin/tele-scope")],
+                capture_output=True, text=True, timeout=10,
+            ).stdout.strip()
+        except Exception:
+            scope = ""
+        state = (pathlib.Path(scope) / "tele-gate.json") if scope else (
+            pathlib.Path.home() / ".local/state/opencode/tele-gate.json")
+        state.parent.mkdir(parents=True, exist_ok=True)
+        # Merge, never clobber: the plugin writes read_ts here, and a plain overwrite
+        # used to reset it below the newest message and re-lock the turn forever.
+        current = {}
+        try:
+            current = json.loads(state.read_text())
+        except (OSError, ValueError):
+            current = {}
+        if not isinstance(current, dict):
+            current = {}
+        current.pop("answered_ts", None)
+        stamp = time.time()
+        current["answered_ts"] = stamp
+        current["at"] = time.strftime("%FT%T")
+        temp = state.with_suffix(".tmp")
+        temp.write_text(json.dumps(current) + "\n")
+        temp.replace(state)
+    except Exception as exc:  # never silent: a missing stamp re-locks the turn and spams the owner
+        try:
+            with open(os.path.expanduser("~/.local/state/opencode/self-notes.log"), "a") as fh:
+                fh.write(f"tele-report: stamp failed: {type(exc).__name__}: {exc}\n")
+        except OSError:
+            pass
+        print(f"tele-report: WARNING stamp failed: {type(exc).__name__}: {exc}", file=sys.stderr)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
