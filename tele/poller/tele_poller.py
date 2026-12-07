@@ -5,8 +5,8 @@ and writes a wake line to /tmp/main_wake.log so the Claude Monitor fires.
 """
 import json, os, re, subprocess, sys, time, urllib.request, urllib.parse
 
-sys.path.insert(0, "/home/roni-saguey/.local/lib")
-sys.path.insert(0, "/home/roni/Roni_workspace/personal-stack/shared/lib")
+sys.path.insert(0, os.environ.get("TELE_LIB", os.path.expanduser("~/.local/lib")))
+sys.path.insert(0, os.environ.get("TELE_SHARED_LIB", os.path.expanduser("~/Roni_workspace/personal-stack/shared/lib")))
 try:
     from agent_route import handle_route_command
 except Exception:
@@ -14,7 +14,7 @@ except Exception:
 
 OWNER_ACK = "OWNER MESSAGE: read your inbox line, ack on tele, act, report on tele."
 
-TOKEN = [l.split("=", 1)[1].strip() for l in open("/home/roni/Roni_workspace/telebridge/bot.env")
+TOKEN = [l.split("=", 1)[1].strip() for l in open(os.environ.get("TELE_BOT_ENV", os.path.expanduser("~/Roni_workspace/telebridge/bot.env")))
          if l.strip().startswith("TELEGRAM_BOT_TOKEN=")][0]
 API = f"https://api.telegram.org/bot{TOKEN}"
 # Pidfile for the monitors dashboard (reads /tmp/tele_poller.pid)
@@ -353,8 +353,8 @@ def _run_control(kind, arg):
         except Exception as exc:
             return f"save_claude: failed — {exc}"
     py = "/usr/bin/python3"
-    pause = "/home/roni-saguey/.local/bin/agent-pause.py"
-    status = "/home/roni-saguey/.local/bin/agent-status"
+    pause = os.path.expanduser("~/.local/bin/agent-pause.py")
+    status = os.path.expanduser("~/.local/bin/agent-status")
     cmds = {
         "status": [status],
         "list": [py, pause, "list"],
