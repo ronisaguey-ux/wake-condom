@@ -5,10 +5,10 @@ R="$(cd "$(dirname "$0")" && pwd)"
 BIN="$HOME/.local/bin"; NODE="$(command -v node)"
 mkdir -p "$BIN" "$HOME/.config/systemd/user"
 
-ln -sfn "$R/bin/wake-condom.js" "$BIN/wake-condom"
-chmod +x "$R/bin/wake-condom.js"
+ln -sfn "$R/dist/wake-condom.js" "$BIN/wake-condom"
+chmod +x "$R/dist/wake-condom.js"
 
-sed "s#^ExecStart=.*#ExecStart=$NODE $R/bin/wake-condom.js loop#" "$R/systemd/wake-condom.service" \
+sed "s#^ExecStart=.*#ExecStart=$NODE $R/dist/wake-condom.js loop#" "$R/systemd/wake-condom.service" \
   > "$HOME/.config/systemd/user/wake-condom.service"
 systemctl --user daemon-reload
 systemctl --user enable --now wake-condom.service
@@ -20,7 +20,7 @@ p = pathlib.Path.home() / ".config/tool-call-compactor/tcc.config.json"
 cfg = json.loads(p.read_text())
 cfg.setdefault("mcp", {})["wake-condom"] = {
     "type": "local",
-    "command": ["/usr/bin/env", "node", f"{root}/bin/wake-condom.js", "serve"],
+    "command": ["/usr/bin/env", "node", f"{root}/dist/wake-condom.js", "serve"],
 }
 cfg.setdefault("groups", {})["wake"] = {
     "description": "wake-condom: budgeted wakes (<=200 tokens) fired at a time, after a delay, or on a shell condition; one-shot, N times, or infinite.",
