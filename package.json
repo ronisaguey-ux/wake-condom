@@ -1,0 +1,20 @@
+{
+  "devDependencies": {
+    "@types/node": "^22.20.7",
+    "typescript": "^5.6.3"
+  },
+  "version": "1.1.0",
+  "type": "module",
+  "bin": {
+    "wake-condom": "dist/wake-condom.js"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "test": "npm run build && bash test/run.sh",
+    "prepare": "npm run build"
+  },
+  "files": [
+    "dist",
+    "README.md"
+  ]
+}
