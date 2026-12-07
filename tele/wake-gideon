@@ -1,0 +1,30 @@
+#!/bin/bash
+# Wake Gideon instead of messaging the owner.
+#
+# The owner's standing rule (2026-11-18): nothing automated may send him a
+# Telegram message. Scripts, timers and watchers call this, Gideon wakes, and
+# Gideon decides whether the owner needs to hear it.
+#
+#   wake-gideon "what happened"
+#
+# Falls back to the log file when no pinned session exists, so a missing pin
+# never turns into a silent drop.
+set -uo pipefail
+text="${1:-wake with no text}"
+log="${HOME}/.local/state/opencode/wake-gideon.log"
+sid=""
+for pin in "${HOME}/.local/state/opencode/openbot_session" "${HOME}/.local/state/opencode/session_id"; do
+  [ -r "$pin" ] || continue
+  candidate=$(tr -d '[:space:]' <"$pin")
+  case "$candidate" in
+    ses_*) sid="$candidate"; break ;;
+  esac
+done
+if [ -z "$sid" ]; then
+  printf '%s NO_SESSION %s\n' "$(date -Is)" "$text" >>"$log"
+  exit 1
+fi
+out=$(timeout 60 bun "${HOME}/.local/lib/ocbridge/oc_send.js" "$text" --session "$sid" --async 2>&1)
+rc=$?
+printf '%s sid=%s rc=%s %s\n' "$(date -Is)" "$sid" "$rc" "$(tr '\n' ' ' <<<"$out" | cut -c1-300)" >>"$log"
+exit $rc

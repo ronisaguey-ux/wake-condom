@@ -1,0 +1,51 @@
+# wake-condom
+
+Everything that wakes an OpenCode agent: the wake budget tool, the Telegram wake
+path, and the watchers — one repo, one place to update.
+
+## Rule zero — the budget
+
+**No wake message may exceed 200 tokens** (800 chars at 4 chars/token). Every fire is
+a full-context turn, so a long wake is paid for in uncached input on every fire. The
+limit is enforced at creation, re-checked before every fire, and an over-budget wake
+is refused with its token count — never truncated.
+
+## Layout
+
+| path | what |
+|---|---|
+| `bin/wake-condom.js` | MCP server + scheduler (roles: `serve`, `loop`, `tick`, `list`, `create`) |
+| `test/run.sh` | contract tests: budget rejection, activation, repetition |
+| `systemd/wake-condom.service` | scheduler, 15 s tick |
+| `tele/tele_poller.py` | Telegram long-poll → one inbox line per message → short wake (plain messages background the running tool; only `/interrupt` aborts) |
+| `tele/oc_wake_watch.sh` | watches a session inbox and wakes that session |
+| `tele/wake-gideon` | wake Gideon instead of messaging the owner |
+| `tele/tele-mcp`, `tele/tele-scope`, `tele/tele-report`, `tele/tele_inbox_gate.py` | the session-scoped tele plumbing |
+
+## MCP tools
+
+| tool | what |
+|---|---|
+| `wake_create` | message + (`at` \| `after_seconds` \| `condition`) + `repeat` (`once` \| `times` \| `infinite`) + `every_seconds` |
+| `wake_list` | list wakes, optional `status` filter |
+| `wake_cancel` | cancel by id (record kept) |
+| `wake_run` | fire now |
+| `wake_check` | check a message against the 200-token budget |
+
+Registered in the tool-call compactor as `mcp.wake-condom`, group `wake`.
+
+## Invariants (learned the hard way)
+
+- Wakes are session scoped: `~/.local/state/opencode/sessions/<sid>/`.
+- One owner message = one inbox line (Telegram redelivers updates).
+- A plain owner message never waits for a running tool and never aborts a turn;
+  only `/interrupt` does.
+- Wake text carries no owner words — it points at the inbox line.
+- State: `~/.local/state/wake-condom/wakes.json`, atomic writes, `wake-condom.log`.
+
+## CLI
+
+```
+wake-condom serve | loop | tick | list
+wake-condom create --message "check the queue" --after 300 --repeat infinite --every 900
+```
