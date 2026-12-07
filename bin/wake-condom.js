@@ -3,7 +3,7 @@
 // Roles: serve (MCP stdio) | loop (scheduler) | tick (one pass) | list | create
 // Owner rule (2026-12-07): a wake message may NEVER exceed 200 tokens. Every fire is
 // a full-context turn, so budget is enforced at creation and re-checked before firing.
-import { mkdirSync, readFileSync, renameSync, writeFileSync, appendFileSync } from "node:fs";
+import { mkdirSync, readFileSync, renameSync, writeFileSync, appendFileSync, existsSync, openSync, closeSync, unlinkSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { spawnSync } from "node:child_process";
@@ -17,16 +17,59 @@ const BUN = process.env.WAKE_CONDOM_BUN || join(homedir(), ".local/bin/bun");
 const TICK_MS = Number(process.env.WAKE_CONDOM_TICK_MS || 15000);
 const MAX_TOKENS = 200;
 const MAX_CHARS = 800;
+// Owner (2026-12-07): the ONLY exception to the 200-token rule is agent-to-agent
+// messaging, so a hand-off is not truncated. Those wakes get a 500-token cap.
+const MAX_TOKENS_AGENT = 500;
+const MAX_CHARS_AGENT = 2000;
 const COND_TIMEOUT = 8000;
+const MAX_WAKES = 500;
+const LOCK_FILE = join(STATE_DIR, "scheduler.lock");
+const LOCK_STALE = 60;
+const LOG_MAX_BYTES = 5 * 1024 * 1024;
 
 function countTokens(t) { return Math.ceil([...String(t)].length / 4); }
 function now() { return Date.now() / 1000; }
-function log(l) { try { mkdirSync(STATE_DIR, { recursive: true }); appendFileSync(LOG, `${new Date().toISOString()} ${l}\n`); } catch {} }
+function log(l) {
+  try {
+    mkdirSync(STATE_DIR, { recursive: true });
+    try {
+      if (statSync(LOG).size > LOG_MAX_BYTES) renameSync(LOG, `${LOG}.1`);
+    } catch {}
+    appendFileSync(LOG, `${new Date().toISOString()} ${l}\n`);
+  } catch {}
+}
+
+// Single-flight: two schedulers (a restarted unit plus a stray process) must not
+// fire the same wake twice. O_EXCL create; a lock older than LOCK_STALE is broken.
+function acquireLock() {
+  try {
+    mkdirSync(STATE_DIR, { recursive: true });
+    try {
+      const age = Date.now() / 1000 - statSync(LOCK_FILE).mtimeMs / 1000;
+      if (age > LOCK_STALE) unlinkSync(LOCK_FILE);
+    } catch {}
+    const fd = openSync(LOCK_FILE, "wx");
+    writeFileSync(fd, String(process.pid));
+    closeSync(fd);
+    return true;
+  } catch {
+    return false;
+  }
+}
+function releaseLock() {
+  try { if (readFileSync(LOCK_FILE, "utf8").trim() === String(process.pid)) unlinkSync(LOCK_FILE); } catch {}
+}
+for (const sig of ["exit", "SIGINT", "SIGTERM"]) process.on(sig, () => { releaseLock(); if (sig !== "exit") process.exit(0); });
 function load() { try { const d = JSON.parse(readFileSync(STORE, "utf8")); return Array.isArray(d?.wakes) ? d : { version: 1, wakes: [] }; } catch { return { version: 1, wakes: [] }; } }
 function save(d) { mkdirSync(STATE_DIR, { recursive: true }); const t = `${STORE}.${process.pid}.tmp`; writeFileSync(t, JSON.stringify(d, null, 2) + "\n"); renameSync(t, STORE); }
 function newId() { return `wake_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`; }
+const SESSION_RE = /^ses_[A-Za-z0-9]+$/;
 function resolveSession(explicit) {
-  if (explicit) return String(explicit).trim();
+  if (explicit) {
+    const sid = String(explicit).trim();
+    if (!SESSION_RE.test(sid)) throw new Error(`invalid session id: ${sid}`);
+    return sid;
+  }
   try { const s = readFileSync(SESSION_FILE, "utf8").trim().split("\n")[0].trim(); if (s) return s; } catch {}
   return (process.env.OC2_SESSION || process.env.OC_SESSION_SCOPE || "").trim();
 }
@@ -34,9 +77,12 @@ function resolveSession(explicit) {
 export function buildWake(input) {
   const message = String(input?.message ?? "").trim();
   if (!message) throw new Error("message is required");
+  const agentMessage = Boolean(input?.agent_message || input?.to_agent);
+  const tokenCap = agentMessage ? MAX_TOKENS_AGENT : MAX_TOKENS;
+  const charCap = agentMessage ? MAX_CHARS_AGENT : MAX_CHARS;
   const tokens = countTokens(message);
-  if (tokens > MAX_TOKENS) throw new Error(`wake message is ${tokens} tokens; limit is ${MAX_TOKENS} (${MAX_CHARS} chars max).`);
-  if ([...message].length > MAX_CHARS) throw new Error(`wake message is ${[...message].length} chars; limit is ${MAX_CHARS}.`);
+  if (tokens > tokenCap) throw new Error(`wake message is ${tokens} tokens; limit is ${tokenCap} (${charCap} chars max)${agentMessage ? " for agent-to-agent" : ""}.`);
+  if ([...message].length > charCap) throw new Error(`wake message is ${[...message].length} chars; limit is ${charCap}.`);
 
   const repeat = String(input?.repeat ?? "once").toLowerCase();
   if (!["once", "times", "infinite"].includes(repeat)) throw new Error(`repeat must be once, times or infinite (got ${repeat})`);
@@ -61,8 +107,10 @@ export function buildWake(input) {
   if (at != null && repeat !== "once" && every == null) throw new Error("a recurring wake also needs every_seconds");
   if (repeat !== "once" && every == null && !condition) throw new Error("a recurring wake needs every_seconds or a condition");
 
+  const session = resolveSession(input?.session) || null;
+  if (!session) throw new Error("no target session (pass session, or make sure the pin file exists)");
   return {
-    id: newId(), message, tokens, session: resolveSession(input?.session) || null,
+    id: newId(), message, tokens, agent_message: agentMessage, session,
     title: input?.title ? String(input.title).slice(0, 80) : null,
     at, condition, every_seconds: every, repeat, count,
     runs: 0, created_at: now(), last_run_at: null, status: "active",
@@ -80,6 +128,7 @@ function dueNow(w, t) {
 }
 
 export function fire(w) {
+  if (!existsSync(OC_SEND)) { log("send helper missing: " + OC_SEND); return { ok: false, reason: "send helper missing" }; }
   if (countTokens(w.message) > MAX_TOKENS) { log(`refused ${w.id}: over budget`); return { ok: false, reason: "over token budget" }; }
   const session = w.session || resolveSession(null);
   if (!session) return { ok: false, reason: "no session" };
@@ -92,6 +141,7 @@ export function fire(w) {
 }
 
 export function runTick() {
+  if (!acquireLock()) return { skipped: "another scheduler holds the lock" };
   const data = load(); const t = now(); const fired = []; let changed = false;
   for (const w of data.wakes) {
     if (!dueNow(w, t)) continue;
@@ -104,6 +154,7 @@ export function runTick() {
     fired.push({ id: w.id, runs: w.runs, status: w.status });
   }
   if (changed) save(data);
+  releaseLock();
   return fired;
 }
 
@@ -113,7 +164,7 @@ const TOOLS = [
   { name: "wake_list", description: "List wakes with status, schedule and run counts.", inputSchema: { type: "object", properties: { status: { type: "string" }, limit: { type: "number" } } } },
   { name: "wake_cancel", description: "Cancel a wake by id.", inputSchema: { type: "object", properties: { id: { type: "string" } }, required: ["id"] } },
   { name: "wake_run", description: "Fire a wake immediately.", inputSchema: { type: "object", properties: { id: { type: "string" } }, required: ["id"] } },
-  { name: "wake_check", description: "Check a message against the 200-token budget without creating anything.", inputSchema: { type: "object", properties: { message: { type: "string" } }, required: ["message"] } },
+  { name: "wake_check", description: "Check a message against the 200-token budget (500 for agent_message) without creating anything.", inputSchema: { type: "object", properties: { message: { type: "string" }, agent_message: { type: "boolean" } }, required: ["message"] } },
 ];
 
 function ok(payload) { return { content: [{ type: "text", text: JSON.stringify(payload, null, 2) }], isError: false }; }
@@ -122,7 +173,10 @@ function err(m) { return { content: [{ type: "text", text: `error: ${m}` }], isE
 function handleTool(name, args) {
   const data = load();
   if (name === "wake_create") {
-    try { const w = buildWake(args || {}); data.wakes.push(w); save(data); log(`created ${w.id} tokens=${w.tokens} repeat=${w.repeat}`); return ok({ ok: true, id: w.id, tokens: w.tokens, wake: w }); }
+    try {
+      if (data.wakes.filter((x) => x.status === "active").length >= MAX_WAKES) return err(`wake limit reached (${MAX_WAKES} active)`);
+      const w = buildWake(args || {}); data.wakes.push(w); save(data); log(`created ${w.id} tokens=${w.tokens} repeat=${w.repeat}`); return ok({ ok: true, id: w.id, tokens: w.tokens, wake: w });
+    }
     catch (e) { return err(e.message); }
   }
   if (name === "wake_list") {
@@ -141,7 +195,9 @@ function handleTool(name, args) {
   }
   if (name === "wake_check") {
     const m = String(args?.message ?? ""); const tokens = countTokens(m);
-    return ok({ tokens, limit: MAX_TOKENS, ok: tokens <= MAX_TOKENS && [...m].length <= MAX_CHARS, chars: [...m].length });
+    const cap = args?.agent_message ? MAX_TOKENS_AGENT : MAX_TOKENS;
+    const ccap = args?.agent_message ? MAX_CHARS_AGENT : MAX_CHARS;
+    return ok({ tokens, limit: cap, ok: tokens <= cap && [...m].length <= ccap, chars: [...m].length, agent_message: Boolean(args?.agent_message) });
   }
   return err(`unknown tool ${name}`);
 }
@@ -179,6 +235,6 @@ else if (cmd === "tick") console.log(JSON.stringify({ fired: runTick() }, null, 
 else if (cmd === "list") console.log(JSON.stringify(load().wakes, null, 2));
 else if (cmd === "create") {
   const f = {}; for (let i = 0; i < rest.length; i += 2) f[rest[i].replace(/^--/, "")] = rest[i + 1];
-  const w = buildWake({ message: f.message, title: f.title, at: f.at, after_seconds: f.after, condition: f.condition, every_seconds: f.every, repeat: f.repeat, count: f.count, session: f.session });
+  const w = buildWake({ message: f.message, title: f.title, at: f.at, after_seconds: f.after, condition: f.condition, every_seconds: f.every, repeat: f.repeat, count: f.count, session: f.session, agent_message: f.agent_message === "1" || f.agent_message === "true" || f["agent-message"] === "1" });
   const d = load(); d.wakes.push(w); save(d); console.log(JSON.stringify({ ok: true, id: w.id, tokens: w.tokens }, null, 2));
 } else { console.error("usage: wake-condom.js serve|loop|tick|list|create --message ... --after N"); process.exit(2); }

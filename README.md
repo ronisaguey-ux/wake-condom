@@ -10,6 +10,13 @@ a full-context turn, so a long wake is paid for in uncached input on every fire.
 limit is enforced at creation, re-checked before every fire, and an over-budget wake
 is refused with its token count — never truncated.
 
+**The one exception: agent-to-agent messages** (`agent_message: true`) get a
+**500-token** cap, so a hand-off between agents is not truncated.
+
+Hardening: a single-flight lock stops two schedulers double-firing, active wakes are
+capped at 500, session ids are validated (`ses_...`), the log rotates at 5 MB, and
+condition shells are bounded by an 8 s timeout.
+
 ## Layout
 
 | path | what |
