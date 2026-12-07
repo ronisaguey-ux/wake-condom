@@ -2,7 +2,7 @@
 # Contract tests: budget enforcement, activation, repetition.
 set -euo pipefail
 DIR=$(mktemp -d); export WAKE_CONDOM_DIR="$DIR" WAKE_CONDOM_DRYRUN=1
-BIN="$(cd "$(dirname "$0")/.." && pwd)/bin/wake-condom.js"
+BIN="$(cd "$(dirname "$0")/.." && pwd)/dist/wake-condom.js"
 fail=0
 chk(){ if [ "$1" != "$2" ]; then echo "FAIL $3: got [$1] want [$2]"; fail=1; else echo "ok $3"; fi; }
 node "$BIN" create --message "short wake" --after 0 >/dev/null

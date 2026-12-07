@@ -4,7 +4,7 @@ After=opencode2-serve.service
 
 [Service]
 Type=simple
-ExecStart=/home/roni-saguey/.local/bin/node /home/roni/Roni_workspace/wake-condom/bin/wake-condom.js loop
+ExecStart=/home/roni-saguey/.local/bin/node /home/roni/Roni_workspace/wake-condom/dist/wake-condom.js loop
 Restart=always
 RestartSec=5
 Environment=WAKE_CONDOM_TICK_MS=15000
