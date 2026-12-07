@@ -1,0 +1,13 @@
+[Unit]
+Description=wake-condom scheduler (fires due wakes, 15s tick)
+After=opencode2-serve.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/node /home/roni/Roni_workspace/wake-condom/bin/wake-condom.js loop
+Restart=always
+RestartSec=5
+Environment=WAKE_CONDOM_TICK_MS=15000
+
+[Install]
+WantedBy=default.target
