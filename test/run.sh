@@ -17,4 +17,8 @@ chk "$(node -e "const w=JSON.parse(require('fs').readFileSync('$DIR/wakes.json',
 node "$BIN" create --message "cond" --condition "true" --repeat infinite --every 5 >/dev/null
 node "$BIN" tick >/dev/null
 chk "$(node -e "const w=JSON.parse(require('fs').readFileSync('$DIR/wakes.json','utf8')).wakes[2];console.log(w.runs)")" "1" "condition wake fires"
+# agent-to-agent exemption: 500 tokens allowed, plain still capped at 200
+out=$(node "$BIN" create --message "$(printf 'y%.0s' $(seq 1 1300))" --after 0 2>&1 || true)
+case "$out" in *"325 tokens"*) echo "ok plain 325 rejected";; *) echo "FAIL plain 325: $out"; fail=1;; esac
+node "$BIN" create --message "$(printf 'y%.0s' $(seq 1 1300))" --after 0 --agent-message 1 >/dev/null && echo "ok agent 325 allowed"
 rm -rf "$DIR"; exit $fail
