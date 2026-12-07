@@ -638,3 +638,295 @@ def _serve_pid():
                 if pid and os.path.exists(f"/proc/{pid}"):
                     return int(pid)
     except Exception:
+        pass
+    for unit in ("opencode2-serve.service", "opencode-serve.service"):
+        try:
+            out = _run(["systemctl", "--user", "show", "-p", "MainPID", "--value", unit])
+            pid = int((out or "0").strip() or 0)
+            if pid > 0:
+                return pid
+        except Exception:
+            pass
+    return None
+
+
+def _run(argv):
+    """Small helper: never raises, returns stdout or ''."""
+    import subprocess
+    try:
+        return subprocess.run(argv, capture_output=True, text=True, timeout=10).stdout
+    except Exception:
+        return ""
+
+
+def _proc_dead(pid):
+    """True if the process is gone OR a zombie.
+
+    ★ `os.kill(pid, 0)` is NOT a liveness test: it succeeds on a ZOMBIE, which is a process that
+    has already been terminated and is only waiting to be reaped. Using it as "still alive" makes
+    a finished process look running and reports a force-kill that never happened.
+    """
+    try:
+        with open(f"/proc/{pid}/stat") as f:
+            st = f.read().rsplit(")", 1)[1].split()[0]
+    except FileNotFoundError:
+        return True
+    except Exception:
+        return False
+    return st == "Z"
+
+
+def stop_transient_scopes():
+    """Stop ad-hoc transient systemd user scopes spawned by tools/subagents (e.g. systemd-run)."""
+    import subprocess
+    stopped = []
+    try:
+        r = subprocess.run(["systemctl", "--user", "list-units", "--type=scope", "--state=running", "--no-legend"],
+                           capture_output=True, text=True, timeout=5)
+        for line in r.stdout.splitlines():
+            unit = line.split()[0]
+            if unit.endswith(".scope") and not unit.startswith(("app-", "tmux-spawn-", "init.")):
+                subprocess.run(["systemctl", "--user", "stop", unit], capture_output=True, timeout=5)
+                stopped.append(unit)
+    except Exception:
+        pass
+    return stopped
+
+
+def sweep_running_commands(min_age_s=None, dry_run=False, hard=False):
+    """SIGTERM (then SIGKILL) long-running shell tools under the opencode serve.
+
+    `hard=True` is the `/kill` path: SIGKILL straight away, no grace. Nothing gets to trap the
+    signal, so a command that ignores SIGTERM cannot survive it.
+    """
+    import subprocess, time as _t
+    if not dry_run:
+        for sc in stop_transient_scopes():
+            print(f"[tele] stopped runaway transient scope: {sc}", flush=True)
+    # ★ /kill means NOW. The age threshold exists so `/interrupt` does not terminate a command
+    # that is about to finish on its own, but an explicit kill request must not be filtered by it
+    # -- measured: a `sleep 150` fired at 5 s old was skipped and `killed=0` while the owner asked
+    # for it dead. `hard` therefore ignores the threshold unless one is passed explicitly.
+    if hard and min_age_s is None:
+        min_age = 0
+    else:
+        min_age = INTERRUPT_MIN_AGE_S if min_age_s is None else min_age_s
+    serve = _serve_pid()
+    if not serve:
+        return []
+    try:
+        r = subprocess.run(["pgrep", "-P", str(serve)], capture_output=True, text=True,
+                           timeout=10)
+        kids = [int(x) for x in r.stdout.split() if x.strip().isdigit()]
+    except Exception:
+        return []
+
+    now = _t.time()
+    victims = []
+    for pid in kids:
+        try:
+            cmd = open(f"/proc/{pid}/cmdline", "rb").read().replace(b"\0", b" ").decode(
+                errors="replace").strip()
+        except Exception:
+            continue
+        if not cmd.startswith("/bin/bash") and not cmd.startswith("/usr/bin/bash"):
+            continue
+        # ★ THE MARKER IS CHECKED AGAINST WHAT THE SHELL IS RUNNING, not the whole
+        # command line. `bash -c grep mcp x` is an ordinary tool call; `bash -c
+        # python3 .../mcp-server ...` is infrastructure. Taking the first token after
+        # `-c` separates them; matching the whole string does not.
+        after_c = cmd.split(" -c ", 1)[1] if " -c " in cmd else cmd
+        target = after_c.strip().split()[0] if after_c.strip() else ""
+        if any(m in target for m in _INFRA_MARKERS):
+            continue
+        try:
+            # process start time from /proc stat, field 22 (/proc/uptime ticks)
+            with open("/proc/uptime") as f:
+                uptime = float(f.read().split()[0])
+            with open(f"/proc/{pid}/stat") as f:
+                fields = f.read().rsplit(")", 1)[1].split()
+            starttime = int(fields[19]) / os.sysconf("SC_CLK_TCK")
+            age = uptime - starttime
+        except Exception:
+            age = min_age + 1          # unreadable age: treat as old enough to act on
+        if "sleep " in cmd or "sleep\t" in cmd:
+            age = max(age, min_age)
+        if age < min_age:
+            continue
+        victims.append((pid, age, cmd[:110]))
+
+    if dry_run:
+        return victims
+
+    out = []
+    for pid, age, cmd in victims:
+        # ★ KILL THE WHOLE PROCESS GROUP, NOT JUST bash. Measured: killing the bash pid
+        # alone left its children (the actual `sleep`/`pytest`) running as orphans and the
+        # TOOL CALL HUNG to its 300 s timeout instead of returning -- so the interrupt did
+        # not yield the turn, which is the entire point. A tool's bash child gets its own
+        # pgid (verified: pgid==pid, separate from the serve's), so killpg takes the shell
+        # and everything it started without touching the serve or the MCP servers.
+        sig = 9 if hard else 15
+        try:
+            pgid = os.getpgid(pid)
+        except Exception:
+            pgid = None
+        try:
+            if pgid and pgid != os.getpgrp():
+                os.killpg(pgid, sig)
+            else:
+                os.kill(pid, sig)
+        except Exception:
+            pass
+        out.append((pid, age, cmd))
+    if hard:
+        # No grace at all on the /kill path: SIGKILL is already immediate and cannot be trapped.
+        _t.sleep(0.5)
+    else:
+        # grace, then force anything that ignored the term
+        _t.sleep(2)
+    for pid, age, cmd in victims:
+        if not hard:
+            # ★ `os.kill(pid, 0)` IS NOT A LIVENESS TEST -- it succeeds on a ZOMBIE (terminated,
+            # not yet reaped by its parent), so a process that died on the SIGTERM above would
+            # still look alive and get a pointless SIGKILL, and the log would claim a force-kill
+            # that never happened. Read the actual state instead: Z (and a missing /proc entry)
+            # both mean gone. Same lesson as the harness's isAlive() counting zombies.
+            if _proc_dead(pid):
+                cmd = cmd + " [exited on SIGTERM]"
+            else:
+                try:
+                    pgid = os.getpgid(pid)
+                except Exception:
+                    pgid = None
+                try:
+                    if pgid and pgid != os.getpgrp():
+                        os.killpg(pgid, 9)
+                    else:
+                        os.kill(pid, 9)
+                    cmd = cmd + " [SIGKILL]"
+                except Exception:
+                    pass
+        print(f"[tele] {'KILL' if hard else 'INTERRUPT'} terminated pgid of pid={pid} "
+              f"age={age:.0f}s :: {cmd[:90]}", flush=True)
+    if out:
+        try:
+            _wl = os.environ.get("OC_WAKE_LOG",
+                                os.path.expanduser("~/.local/share/opencode/wake_delivery.log"))
+            with open(_wl, "a") as f:
+                for pid, age, cmd in out:
+                    f.write(f"{time.strftime('%F %T')} INTERRUPT killed pid={pid} "
+                            f"age={age:.0f}s :: {cmd}\n")
+        except Exception:
+            pass
+    return out
+
+def main():
+    # `offset` and `_last_wake` are MODULE globals (offset seeded from
+    # ~/.local/state/tele_offset at import). Assigning them inside the loop
+    # would otherwise make them local.
+    global offset, _last_wake
+    while True:
+        try:
+            data = api("getUpdates", {"timeout": 50, "offset": offset, "allowed_updates": '["message"]'})
+            for upd in data.get("result", []):
+                offset = max(offset, upd["update_id"] + 1)
+                open(_OFFSET_FILE, "w").write(str(offset))
+                msg = upd.get("message") or {}
+                text = msg.get("text") or msg.get("caption") or ""
+                photo = msg.get("photo") or []
+                doc = msg.get("document") or {}
+                saved = None
+                if photo or doc:
+                    try:
+                        fid = photo[-1]["file_id"] if photo else doc.get("file_id")
+                        fname = doc.get("file_name") or (
+                            "photo_" + str(msg.get("date", "0"))
+                            + "_" + str(msg.get("message_id", "0")) + ".jpg")
+                        info = api("getFile", {"file_id": fid})
+                        fpath = info["result"]["file_path"]
+                        url = f"https://api.telegram.org/file/bot{TOKEN}/{fpath}"
+                        dest_dir = "/tmp/tele_files"
+                        os.makedirs(dest_dir, exist_ok=True)
+                        dest = os.path.join(dest_dir, fname)
+                        with urllib.request.urlopen(url, timeout=60) as r, open(dest, "wb") as out:
+                            out.write(r.read())
+                        saved = dest
+                    except Exception as e:
+                        print(f"[tele] file download error: {e}", flush=True)
+                if not text.strip() and not saved:
+                    continue
+                rec = {"ts": msg.get("date"), "chat_id": str(msg.get("chat", {}).get("id")),
+                       "from": str(msg.get("from", {}).get("first_name", "?")), "text": text}
+                if saved:
+                    rec["file"] = saved
+                    rec["text"] = (text + f" [file: {saved}]").strip()
+                # ★ Mark the line BEFORE it is appended, so the record on disk says an
+                # interrupt happened even if the wake path below fails. The flag is additive:
+                # every existing consumer reads `from`/`text` and ignores unknown keys.
+                ctl = _control_command(text)
+                if ctl is not None:
+                    print(f"[tele] control {ctl[0]} {ctl[1]}: {text[:40]}", flush=True)
+                    _reply(rec["chat_id"], _run_control(ctl[0], ctl[1]))
+                    continue
+                route_resp = handle_route_command(text, "gideon")
+                if route_resp:
+                    print(f"[tele] route command: {text.strip()} -> {route_resp}", flush=True)
+                    _reply(rec["chat_id"], route_resp)
+                    continue
+                hit = _command_body(text)
+                if hit is not None:
+                    rec["interrupt"] = True
+                    if hit[2]:
+                        rec["kill"] = True
+                # A session with no id has nowhere private to write; refusing is the
+                # correct failure — a shared inbox is the cross-agent leak.
+                if not INBOX_FILE:
+                    print("[tele] no session scope — refusing to write a shared inbox", flush=True)
+                    continue
+                # ★ ONE OWNER MESSAGE = ONE INBOX LINE. Telegram redelivers an update (and a
+                # photo burst repeats the same `date`), so without this guard the same message
+                # is appended 2-8 times and every copy fires its own wake -- the owner sees a
+                # burst of duplicate "read your inbox" nudges for one photo (2026-12-04).
+                if _already_recorded(rec):
+                    print(f"[tele] dup skipped ts={rec.get('ts')}", flush=True)
+                    continue
+                with open(INBOX_FILE, "a") as f:
+                    f.write(json.dumps(rec) + "\n")
+                append_array_inbox(rec)
+                # ★ A PLAIN MESSAGE MUST NOT WAIT FOR THE RUNNING TOOL (owner, 2026-11-17).
+                # The inbox line is already durable, so backgrounding before the wake is
+                # delivered can never lose the message -- the wake watcher retries on its
+                # own. Ctrl-B twice in the TUI, in effect: the command keeps running.
+                if hit is None:
+                    bg = background_running_tools()
+                    print(f"[tele] {bg}", flush=True)
+                    # Owner (2026-12-07: "forces u to read and ack me as soon as I send a
+                    # message"). Do not wait for the wake watcher and never queue behind a
+                    # running turn: abort the generation and fire one short wake now.
+                    print(f"[tele] plain wake: {fire_plain_wake(rec)}", flush=True)
+                # ★ ONE WAKE PER 20 s (owner, 2026-12-04: "make it rate limit to 1 tele wake
+                # every 20s the rest inside that batch together"). A 40-photo album used to
+                # fire 40 wakes; now the first message wakes and the rest land in the inbox
+                # for that same turn to read. The line is already durable above, so a skipped
+                # wake loses nothing -- the next wake (or the current turn) picks it up.
+                global _last_wake
+                now = time.time()
+                if hit is not None or now - _last_wake >= WAKE_MIN_GAP:
+                    _last_wake = now
+                    with open(WAKE_LOG, "a") as f:
+                        f.write(f"tele-wake {os.getpid()} {time.strftime('%H:%M:%S')}\n")
+                else:
+                    print(f"[tele] wake batched (+{now - _last_wake:.0f}s)", flush=True)
+                # Fire AFTER the line is durably on disk: if the wake is lost the message
+                # still exists, and if the write fails we never claim to have taken it.
+                if hit is not None:
+                    fire_interrupt(hit[1], hard=hit[2])
+                print(f"[tele] {rec['from']}: {text[:60]}", flush=True)
+        except Exception as e:
+            print(f"[tele] poll error: {e}", flush=True)
+            time.sleep(5)
+
+
+if __name__ == "__main__":
+    main()
