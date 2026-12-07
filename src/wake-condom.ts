@@ -21,11 +21,12 @@ import {
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { spawnSync } from "node:child_process";
+import { request as httpRequest } from "node:http";
 
 const STATE_DIR: string = process.env.WAKE_CONDOM_DIR ?? join(homedir(), ".local/state/wake-condom");
 const STORE: string = join(STATE_DIR, "wakes.json");
 const LOG: string = join(STATE_DIR, "wake-condom.log");
-const OC_SEND: string = process.env.WAKE_CONDOM_SEND ?? join(homedir(), ".local/lib/ocbridge/oc_send.js");
+const SERVICE_JSON: string = join(homedir(), ".local/state/opencode/service.json");
 const SESSION_FILE: string = join(homedir(), ".local/state/opencode/openbot_session");
 const BUN: string = process.env.WAKE_CONDOM_BUN ?? join(homedir(), ".local/bin/bun");
 const TICK_MS: number = Number(process.env.WAKE_CONDOM_TICK_MS ?? 15000);
@@ -245,19 +246,46 @@ function dueNow(w: Wake, t: number): boolean {
   return w.at != null && t >= w.at;
 }
 
+/**
+ * Deliver one prompt to a session's own OpenCode server — the whole reason ocbridge
+ * existed. It is ~30 lines of HTTP with the Basic auth from service.json, so it lives
+ * here now and the JS sender is gone (owner, 2026-12-07).
+ */
+export function sendPrompt(text: string, session: string, delivery: "queue" | "steer" = "queue"): { ok: boolean; reason?: string } {
+  let url = "", password = "";
+  try {
+    const svc = JSON.parse(readFileSync(SERVICE_JSON, "utf8")) as { url?: string; password?: string };
+    url = String(svc.url || "").replace(/\/+$/, "");
+    password = String(svc.password || "");
+  } catch (e) {
+    return { ok: false, reason: `cannot read ${SERVICE_JSON}: ${(e as Error).message}` };
+  }
+  if (!url || !SESSION_RE.test(session)) return { ok: false, reason: "bad service url or session id" };
+  const body = JSON.stringify(delivery === "steer" ? { text, delivery: "steer" } : { text });
+  const target = new URL(`${url}/api/session/${session}/prompt`);
+  const auth = Buffer.from(`opencode:${password}`).toString("base64");
+  const result = spawnSync("/usr/bin/env", ["node", "-e", `
+    const http = require("node:http");
+    const [target, body, auth] = process.argv.slice(1);
+    const u = new URL(target);
+    const req = http.request({ hostname: u.hostname, port: u.port, path: u.pathname + u.search,
+      method: "POST", headers: { "content-type": "application/json", "content-length": Buffer.byteLength(body), authorization: "Basic " + auth }, timeout: 600000 },
+      (res) => { let d=""; res.on("data",(c)=>d+=c); res.on("end",()=>{ process.exit(res.statusCode && res.statusCode < 400 ? 0 : 1); }); });
+    req.on("error", () => process.exit(2));
+    req.write(body); req.end();
+  `, target.toString(), body, auth], { timeout: 620000, encoding: "utf8", stdio: ["ignore", "ignore", "pipe"] });
+  if (result.status === 0) return { ok: true };
+  return { ok: false, reason: (result.stderr || `status ${result.status}`).trim().slice(0, 200) };
+}
+
 export function fire(w: Pick<Wake, "id" | "message" | "session">): { ok: boolean; reason?: string | null; dry?: boolean } {
-  if (!existsSync(OC_SEND)) { log(`send helper missing: ${OC_SEND}`); return { ok: false, reason: "send helper missing" }; }
   if (countTokens(w.message) > MAX_TOKENS_AGENT) { log(`refused ${w.id}: over budget`); return { ok: false, reason: "over token budget" }; }
   const session = w.session || resolveSession();
   if (!session) return { ok: false, reason: "no session" };
   if (process.env.WAKE_CONDOM_DRYRUN === "1") { log(`dry-run ${w.id}: ${w.message.slice(0, 50)}`); return { ok: true, dry: true }; }
-  // --raw: a scheduler wake carries its own text and must not gain the owner-ack header.
-  const r = spawnSync(BUN, [OC_SEND, w.message, "--session", session, "--async", "--raw"], {
-    timeout: 30000, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"],
-  });
-  const ok = r.status === 0;
-  log(`fire ${w.id} ok=${ok} rc=${r.status} ${(r.stderr ?? "").trim().slice(0, 100)} :: ${w.message.slice(0, 50)}`);
-  return { ok, reason: ok ? null : (r.stderr ?? `rc=${r.status}`).trim().slice(0, 200) };
+  const r = sendPrompt(w.message, session);
+  log(`fire ${w.id} ok=${r.ok} ${r.reason ? r.reason.slice(0, 100) : ""} :: ${w.message.slice(0, 50)}`);
+  return r.ok ? { ok: true } : { ok: false, reason: r.reason };
 }
 
 export function runTick(): { fired: Array<{ id: string; runs: number; status: string }> } | { skipped: string } {
@@ -478,6 +506,15 @@ else if (cmd === "loop") {
   console.log(JSON.stringify(load().wakes, null, 2));
 } else if (cmd === "agents") {
   console.log(JSON.stringify(agentPins(), null, 2));
+} else if (cmd === "prompt") {
+  // Compatibility surface for the old oc_send.js callers: text, --session, --steer.
+  const f = parseFlags(rest);
+  const text = (rest[0] && !rest[0].startsWith("--")) ? rest[0] : (f.message || "");
+  const session = f.session || resolveSession();
+  const trimmed = [...String(text)].slice(0, 800).join("");
+  const r = sendPrompt(trimmed, session, rest.includes("--steer") ? "steer" : "queue");
+  console.log(JSON.stringify({ ok: r.ok, session, reason: r.reason ?? null }, null, 2));
+  if (!r.ok) process.exit(1);
 } else if (cmd === "create" || cmd === "send") {
   const f = parseFlags(rest);
   try {
