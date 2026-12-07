@@ -23,22 +23,86 @@ import { join } from "node:path";
 import { spawnSync } from "node:child_process";
 import { request as httpRequest } from "node:http";
 
-const STATE_DIR: string = process.env.WAKE_CONDOM_DIR ?? join(homedir(), ".local/state/wake-condom");
+/**
+ * Configuration. Nothing in this tool is hardcoded to one machine or one person:
+ * every limit, path and agent name comes from here, with generic defaults.
+ *
+ *   1. $WAKE_CONDOM_CONFIG, or
+ *   2. $XDG_CONFIG_HOME/wake-condom/config.json, or
+ *   3. ~/.config/wake-condom/config.json
+ * A missing file means the defaults below — the tool is usable as-is.
+ */
+interface WakeConfig {
+  stateDir: string;
+  defaultSessionFile: string;
+  serviceJson: string;
+  budget: { maxTokens: number; maxTokensAgent: number; maxChars: number; maxCharsAgent: number };
+  maxActiveWakes: number;
+  tickMs: number;
+  lockStaleSeconds: number;
+  logMaxBytes: number;
+  conditionTimeoutMs: number;
+  agents: { workspaces: string[]; aliases: Record<string, string>; pinFiles: string[]; defaultName?: string };
+}
+
+function defaultConfig(): WakeConfig {
+  return {
+    stateDir: join(homedir(), ".local/state/wake-condom"),
+    defaultSessionFile: join(homedir(), ".local/state/opencode/openbot_session"),
+    serviceJson: join(homedir(), ".local/state/opencode/service.json"),
+    budget: { maxTokens: 200, maxTokensAgent: 500, maxChars: 800, maxCharsAgent: 2000 },
+    maxActiveWakes: 500,
+    tickMs: 15000,
+    lockStaleSeconds: 60,
+    logMaxBytes: 5 * 1024 * 1024,
+    conditionTimeoutMs: 8000,
+    agents: { workspaces: [], aliases: {}, pinFiles: ["state/session_id", "state/attach_session"], defaultName: "default" },
+  };
+}
+
+function configPaths(): string[] {
+  const out: string[] = [];
+  if (process.env.WAKE_CONDOM_CONFIG) out.push(process.env.WAKE_CONDOM_CONFIG);
+  const base = process.env.XDG_CONFIG_HOME || join(homedir(), ".config");
+  out.push(join(base, "wake-condom", "config.json"));
+  return out;
+}
+
+export function loadConfig(): WakeConfig {
+  const cfg = defaultConfig();
+  for (const file of configPaths()) {
+    let raw: Partial<WakeConfig>;
+    try { raw = JSON.parse(readFileSync(file, "utf8")) as Partial<WakeConfig>; } catch { continue; }
+    const merged: WakeConfig = {
+      ...cfg,
+      ...raw,
+      budget: { ...cfg.budget, ...(raw.budget || {}) },
+      agents: { ...cfg.agents, ...(raw.agents || {}) },
+    };
+    if (process.env.WAKE_CONDOM_DIR) merged.stateDir = process.env.WAKE_CONDOM_DIR;
+    return merged;
+  }
+  if (process.env.WAKE_CONDOM_DIR) cfg.stateDir = process.env.WAKE_CONDOM_DIR;
+  return cfg;
+}
+
+const CONFIG: WakeConfig = loadConfig();
+const STATE_DIR: string = CONFIG.stateDir;
 const STORE: string = join(STATE_DIR, "wakes.json");
 const LOG: string = join(STATE_DIR, "wake-condom.log");
-const SERVICE_JSON: string = join(homedir(), ".local/state/opencode/service.json");
-const SESSION_FILE: string = join(homedir(), ".local/state/opencode/openbot_session");
+const SERVICE_JSON: string = CONFIG.serviceJson;
+const SESSION_FILE: string = CONFIG.defaultSessionFile;
 const BUN: string = process.env.WAKE_CONDOM_BUN ?? join(homedir(), ".local/bin/bun");
-const TICK_MS: number = Number(process.env.WAKE_CONDOM_TICK_MS ?? 15000);
-const MAX_TOKENS = 200;
-const MAX_CHARS = 800;
-const MAX_TOKENS_AGENT = 500;
-const MAX_CHARS_AGENT = 2000;
-const MAX_WAKES = 500;
-const COND_TIMEOUT = 8000;
+const TICK_MS: number = Number(process.env.WAKE_CONDOM_TICK_MS ?? CONFIG.tickMs);
+const MAX_TOKENS = CONFIG.budget.maxTokens;
+const MAX_CHARS = CONFIG.budget.maxChars;
+const MAX_TOKENS_AGENT = CONFIG.budget.maxTokensAgent;
+const MAX_CHARS_AGENT = CONFIG.budget.maxCharsAgent;
+const MAX_WAKES = CONFIG.maxActiveWakes;
+const COND_TIMEOUT = CONFIG.conditionTimeoutMs;
 const LOCK_FILE: string = join(STATE_DIR, "scheduler.lock");
-const LOCK_STALE = 60;
-const LOG_MAX_BYTES = 5 * 1024 * 1024;
+const LOCK_STALE = CONFIG.lockStaleSeconds;
+const LOG_MAX_BYTES = CONFIG.logMaxBytes;
 const SESSION_RE = /^ses_[A-Za-z0-9]+$/;
 
 type Repeat = "once" | "times" | "infinite";
@@ -119,15 +183,11 @@ function newId(): string {
   return `wake_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
 }
 
-const WORKSPACES: string[] = [join(homedir(), "Roni_workspace"), "/home/roni/Roni_workspace"];
-const AGENT_ALIASES: Record<string, string> = {
-  felicity: "bugbounty_agent", dave: "george_social_media_assistant",
-  rory: "mick_rory_leadgen_agent", mickrory: "mick_rory_leadgen_agent",
-  mrkrabs: "mr_krabs_flipper_agent", krabs: "mr_krabs_flipper_agent",
-  george: "george_social_media_assistant", gary: "gary_green_data_agent",
-  frank: "frank_freelance_agent", jimmy: "jimmy_reddit_agent",
-  roz: "roz_flipper_agent", shrek: "shrek_content_agent", gideon: "gideon",
-};
+// Agent discovery is configuration, not code: the shipped defaults are empty, and a
+// machine adds its own workspaces/aliases in ~/.config/wake-condom/config.json.
+const WORKSPACES: string[] = CONFIG.agents.workspaces;
+const PIN_FILES: string[] = CONFIG.agents.pinFiles;
+const AGENT_ALIASES: Record<string, string> = CONFIG.agents.aliases;
 
 function agentPins(): Record<string, string> {
   const out: Record<string, string> = {};
@@ -136,9 +196,9 @@ function agentPins(): Record<string, string> {
     try { entries = readdirSync(root, { withFileTypes: true }); } catch { continue; }
     for (const ent of entries) {
       if (!ent.isDirectory()) continue;
-      for (const name of ["session_id", "attach_session"]) {
+      for (const name of PIN_FILES) {
         try {
-          const sid = readFileSync(join(root, ent.name, "state", name), "utf8").trim().split("\n")[0].trim();
+          const sid = readFileSync(join(root, ent.name, name), "utf8").trim().split("\n")[0].trim();
           if (sid && SESSION_RE.test(sid)) { out[ent.name] = sid; break; }
         } catch { /* not every dir is an agent */ }
       }
@@ -146,7 +206,7 @@ function agentPins(): Record<string, string> {
   }
   try {
     const g = readFileSync(SESSION_FILE, "utf8").trim().split("\n")[0].trim();
-    if (g) out.gideon = g;
+    if (g) out[CONFIG.agents.defaultName || "default"] = g;
   } catch { /* no pin */ }
   return out;
 }
@@ -504,7 +564,8 @@ else if (cmd === "loop") {
   console.log(JSON.stringify(runTick(), null, 2));
 } else if (cmd === "list") {
   console.log(JSON.stringify(load().wakes, null, 2));
-} else if (cmd === "agents") {
+} else if (cmd === "config") console.log(JSON.stringify(CONFIG, null, 2));
+else if (cmd === "agents") {
   console.log(JSON.stringify(agentPins(), null, 2));
 } else if (cmd === "prompt") {
   // Compatibility surface for the old oc_send.js callers: text, --session, --steer.
