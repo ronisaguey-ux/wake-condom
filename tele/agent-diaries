@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """agent-diaries — wake every active agent at midnight and have it write its diary entry.
 
-Layout: /home/roni/Roni_workspace/agent_diaries/<agent>/summary_DD_MM_YYYY.md
+Layout: /home/roni/Roni_workspace/agents/notes/diaries/<agent>/summary_DD_MM_YYYY.md
 
 The wake tells the agent to read the clock first, so the date it writes is the real one, then to
 file 30-150 honest words. Paused agents are skipped: waking a paused agent would start work the
