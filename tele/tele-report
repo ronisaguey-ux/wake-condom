@@ -38,7 +38,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-ENV_PATH = "/home/roni/Roni_workspace/telebridge/bot.env"
+ENV_PATH = "/home/roni/Roni_workspace/infra/telegram/telebridge/bot.env"
 
 # This binary is Gideon's bot. Every other agent has its own (tele-send-<agent>,
 # or the tele-own MCP whose token is fixed at spawn), and the leak the owner hit
@@ -46,15 +46,15 @@ ENV_PATH = "/home/roni/Roni_workspace/telebridge/bot.env"
 # checked before a byte is sent: env first, then the session scope, then the
 # working directory, because those are the three ways a caller can be named.
 FOREIGN_WORKSPACES = {
-    "/home/roni/Roni_workspace/bugbounty_agent": "felicity",
-    "/home/roni/Roni_workspace/george_social_media_assistant": "george",
-    "/home/roni/Roni_workspace/frank_freelance_agent": "frank",
-    "/home/roni/Roni_workspace/gary_green_data_agent": "gary",
-    "/home/roni/Roni_workspace/mick_rory_leadgen_agent": "mick",
-    "/home/roni/Roni_workspace/jimmy_reddit_agent": "jimmy",
-    "/home/roni/Roni_workspace/mr_krabs_flipper_agent": "mrkrabs",
-    "/home/roni/Roni_workspace/roz_flipper_agent": "roz",
-    "/home/roni/Roni_workspace/shrek_content_agent": "shrek",
+    "/home/roni/Roni_workspace/agents/live/bugbounty_agent": "felicity",
+    "/home/roni/Roni_workspace/agents/live/george_social_media_assistant": "george",
+    "/home/roni/Roni_workspace/agents/frank_freelance_agent": "frank",
+    "/home/roni/Roni_workspace/agents/live/gary_green_data_agent": "gary",
+    "/home/roni/Roni_workspace/agents/live/mick_rory_leadgen_agent": "mick",
+    "/home/roni/Roni_workspace/agents/live/jimmy_reddit_agent": "jimmy",
+    "/home/roni/Roni_workspace/agents/live/mr_krabs_flipper_agent": "mrkrabs",
+    "/home/roni/Roni_workspace/agents/live/roz_flipper_agent": "roz",
+    "/home/roni/Roni_workspace/agents/live/shrek_content_agent": "shrek",
 }
 
 

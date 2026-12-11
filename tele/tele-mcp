@@ -21,10 +21,10 @@ import { dirname, join } from "node:path";
 import { spawnSync } from "node:child_process";
 import { pathToFileURL } from "node:url";
 
-const SDK = "/home/roni/Roni_workspace/tool-call-compactor/node_modules/@modelcontextprotocol/sdk/dist/esm/server/mcp.js";
+const SDK = "/home/roni/Roni_workspace/infra/condoms/tool-call-compactor/node_modules/@modelcontextprotocol/sdk/dist/esm/server/mcp.js";
 const { McpServer } = await import(pathToFileURL(SDK).href);
 const { createRequire } = await import("node:module");
-const requireFromCompactor = createRequire("/home/roni/Roni_workspace/tool-call-compactor/package.json");
+const requireFromCompactor = createRequire("/home/roni/Roni_workspace/infra/condoms/tool-call-compactor/package.json");
 const z = requireFromCompactor("zod");
 
 const HOME = homedir();
@@ -39,15 +39,15 @@ const AGENT = (process.env.AGENT_NAME || "").trim().toLowerCase();
 const IS_GIDEON = AGENT === "gideon";
 const WORKSPACES = {
   gideon: process.env.HOME || "~",
-  felicity: "/home/roni/Roni_workspace/bugbounty_agent",
-  frank: "/home/roni/Roni_workspace/frank_freelance_agent",
-  gary: "/home/roni/Roni_workspace/gary_green_data_agent",
-  george: "/home/roni/Roni_workspace/george_social_media_assistant",
-  jimmy: "/home/roni/Roni_workspace/jimmy_reddit_agent",
-  mick: "/home/roni/Roni_workspace/mick_rory_leadgen_agent",
-  mrkrabs: "/home/roni/Roni_workspace/mr_krabs_flipper_agent",
-  roz: "/home/roni/Roni_workspace/roz_flipper_agent",
-  shrek: "/home/roni/Roni_workspace/shrek_content_agent",
+  felicity: "/home/roni/Roni_workspace/agents/live/bugbounty_agent",
+  frank: "/home/roni/Roni_workspace/agents/frank_freelance_agent",
+  gary: "/home/roni/Roni_workspace/agents/live/gary_green_data_agent",
+  george: "/home/roni/Roni_workspace/agents/live/george_social_media_assistant",
+  jimmy: "/home/roni/Roni_workspace/agents/live/jimmy_reddit_agent",
+  mick: "/home/roni/Roni_workspace/agents/live/mick_rory_leadgen_agent",
+  mrkrabs: "/home/roni/Roni_workspace/agents/live/mr_krabs_flipper_agent",
+  roz: "/home/roni/Roni_workspace/agents/live/roz_flipper_agent",
+  shrek: "/home/roni/Roni_workspace/agents/live/shrek_content_agent",
 };
 const AGENT_HOME = WORKSPACES[AGENT] ?? join(HOME, "Roni_workspace", AGENT || "unknown-agent");
 
@@ -95,7 +95,7 @@ function sender() {
   }
   for (const rel of ["bot.env", "state/bot.env"]) {
     const p = join(AGENT_HOME, rel);
-    if (existsSync(p)) return ["python3", join(HOME, "Roni_workspace/telebridge/tele_own_mcp.py"), "--send-once"];
+    if (existsSync(p)) return ["python3", join(HOME, "Roni_workspace/infra/telegram/telebridge/tele_own_mcp.py"), "--send-once"];
   }
   throw new Error(`no sender exists for agent ${AGENT}: refusing, because the only remaining option was Gideon's bot`);
 }
@@ -157,4 +157,4 @@ server.tool(
   },
 );
 
-await server.connect(await import(pathToFileURL("/home/roni/Roni_workspace/tool-call-compactor/node_modules/@modelcontextprotocol/sdk/dist/esm/server/stdio.js").href).then((m) => new m.StdioServerTransport()));
+await server.connect(await import(pathToFileURL("/home/roni/Roni_workspace/infra/condoms/tool-call-compactor/node_modules/@modelcontextprotocol/sdk/dist/esm/server/stdio.js").href).then((m) => new m.StdioServerTransport()));
