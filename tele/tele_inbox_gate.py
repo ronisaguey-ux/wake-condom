@@ -48,7 +48,7 @@ def is_bare_interrupt(text: str) -> bool:
 def _owner_chat_id() -> str:
     """The owner's chat id, read once from the telebridge env file."""
     try:
-        with open("/home/roni/Roni_workspace/telebridge/bot.env", encoding="utf-8") as fh:
+        with open("/home/roni/Roni_workspace/infra/telegram/telebridge/bot.env", encoding="utf-8") as fh:
             for line in fh:
                 line = line.strip()
                 if line.startswith("TELEGRAM_CHAT_ID="):
