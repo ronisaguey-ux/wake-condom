@@ -359,12 +359,25 @@ export function sendPrompt(text: string, session: string, delivery: "queue" | "s
   return { ok: false, reason: (result.stderr || `status ${result.status}`).trim().slice(0, 200) };
 }
 
+/**
+ * Tell the OpenCode tool-timeout plugin that a wake just hit. The plugin backgrounds process
+ * tool calls only inside this window, not on every call. Owner, 2026-12-10.
+ */
+export function markWake(session: string): void {
+  try {
+    const dir = join(homedir(), ".local/state/opencode");
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, "wake-active.json"), JSON.stringify({ at: Date.now(), session }) + "\n");
+  } catch { /* the flag is advisory; a failed write just means no backgrounding */ }
+}
+
 export function fire(w: Pick<Wake, "id" | "message" | "session">): { ok: boolean; reason?: string | null; dry?: boolean } {
   if (countTokens(w.message) > MAX_TOKENS_AGENT) { log(`refused ${w.id}: over budget`); return { ok: false, reason: "over token budget" }; }
   const session = w.session || resolveSession();
   if (!session) return { ok: false, reason: "no session" };
   if (process.env.WAKE_CONDOM_DRYRUN === "1") { log(`dry-run ${w.id}: ${w.message.slice(0, 50)}`); return { ok: true, dry: true }; }
   const r = sendPrompt(w.message, session);
+  if (r.ok) markWake(session);
   log(`fire ${w.id} ok=${r.ok} ${r.reason ? r.reason.slice(0, 100) : ""} :: ${w.message.slice(0, 50)}`);
   return r.ok ? { ok: true } : { ok: false, reason: r.reason };
 }
@@ -411,6 +424,7 @@ function fireWatcher(w: WatchConfig, detail: string, printed?: string): boolean 
   const message = template.replace("{detail}", detail).slice(0, MAX_CHARS);
   const target = w.agent ? resolveAgent(w.agent).session : resolveSession();
   const result = sendPrompt(message, target);
+  if (result.ok) markWake(target);
   log(`watcher ${w.name}: ${result.ok ? "fired" : "failed"} ${result.reason ?? ""} :: ${message.slice(0, 60)}`);
   return result.ok;
 }
