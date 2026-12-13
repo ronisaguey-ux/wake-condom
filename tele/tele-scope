@@ -44,7 +44,7 @@ if [ -z "${SID:-}" ] && [ "$PWD" != "$HOME" ]; then
   done
 fi
 if [ -z "${SID:-}" ]; then
-  for pin in "${OC2_PIN:-}" "$HOME/.local/state/opencode/openbot_session"; do
+  for pin in "${OC2_PIN:-}" "${TELE_PRIMARY_PIN:-$HOME/.local/state/opencode/openbot_session}"; do
     [ -n "$pin" ] && [ -f "$pin" ] || continue
     SID=$(tr -d '[:space:]' < "$pin" 2>/dev/null)
     [ -n "$SID" ] && break
@@ -54,7 +54,7 @@ fi
 # exactly how one agent read another's messages.
 [ -n "${SID:-}" ] || { echo "tele-scope: no session id" >&2; exit 1; }
 
-DIR="$HOME/.local/state/opencode/sessions/$SID"
+DIR="${TELE_SESSIONS_DIR:-$HOME/.local/state/opencode/sessions}/$SID"
 mkdir -p "$DIR" || exit 1
 if [ -n "${KEY:-}" ]; then
   echo "$DIR/$KEY"
