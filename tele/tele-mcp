@@ -15,41 +15,85 @@
 //
 // Both stamps live in ~/.local/state/opencode/tele-gate.json; the cursor for
 // tele_read lives beside it in tele-mcp-cursor.json.
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { spawnSync } from "node:child_process";
 import { pathToFileURL } from "node:url";
 
-const SDK = "/home/roni/Roni_workspace/infra/condoms/tool-call-compactor/node_modules/@modelcontextprotocol/sdk/dist/esm/server/mcp.js";
-const { McpServer } = await import(pathToFileURL(SDK).href);
-const { createRequire } = await import("node:module");
-const requireFromCompactor = createRequire("/home/roni/Roni_workspace/infra/condoms/tool-call-compactor/package.json");
-const z = requireFromCompactor("zod");
 
 const HOME = homedir();
 
 /**
- * Every agent runs as the same user, so a single hardcoded inbox made Gideon's
- * queue the gate source for everyone: an agent's tele_read stamped HIS gate and
- * its own lock could never lift. Identity comes from AGENT_NAME (exported by the
- * compactor wrapper), and each agent gets its own inbox, stamps and sender.
+ * CONFIGURATION, NOT NAMES. Every path, agent name and sender this server uses comes from
+ * config, so the same file runs on any machine and any fleet:
+ *
+ *   $TELE_CONFIG
+ *   $XDG_CONFIG_HOME/tele/config.json
+ *   ~/.config/tele/config.json
+ *
+ * Keys (all optional): primaryAgent, agentsRoot, workspaces {name: dir}, pinFiles,
+ * primaryPin, reporter, fallbackInbox, compactorDir, sessionsDir, teleOwnMcp.
+ * Agents not listed are discovered by scanning agentsRoot for directories that carry a pin.
+ *
+ * Every agent usually runs as the same user, so one shared inbox would make the primary
+ * agent's queue the gate source for everyone: the primary agent reads primaryPin + its own
+ * inbox, every other agent is confined to its own workspace. Identity is AGENT_NAME, which
+ * the compactor wrapper exports.
  */
+function expand(p) {
+  return String(p ?? "").replace(/^~(?=$|\/)/, HOME).replace(/^\$HOME(?=$|\/)/, HOME);
+}
+
+function readConfig() {
+  const xdg = process.env.XDG_CONFIG_HOME || join(HOME, ".config");
+  for (const p of [process.env.TELE_CONFIG, join(xdg, "tele", "config.json")]) {
+    if (!p) continue;
+    try { return JSON.parse(readFileSync(expand(p), "utf8")); } catch {}
+  }
+  return {};
+}
+
+const CONFIG = readConfig();
 const AGENT = (process.env.AGENT_NAME || "").trim().toLowerCase();
-const IS_GIDEON = AGENT === "gideon";
-const WORKSPACES = {
-  gideon: process.env.HOME || "~",
-  felicity: "/home/roni/Roni_workspace/agents/live/bugbounty_agent",
-  frank: "/home/roni/Roni_workspace/agents/frank_freelance_agent",
-  gary: "/home/roni/Roni_workspace/agents/live/gary_green_data_agent",
-  george: "/home/roni/Roni_workspace/agents/live/george_social_media_assistant",
-  jimmy: "/home/roni/Roni_workspace/agents/live/jimmy_reddit_agent",
-  mick: "/home/roni/Roni_workspace/agents/live/mick_rory_leadgen_agent",
-  mrkrabs: "/home/roni/Roni_workspace/agents/live/mr_krabs_flipper_agent",
-  roz: "/home/roni/Roni_workspace/agents/live/roz_flipper_agent",
-  shrek: "/home/roni/Roni_workspace/agents/live/shrek_content_agent",
-};
-const AGENT_HOME = WORKSPACES[AGENT] ?? join(HOME, "Roni_workspace", AGENT || "unknown-agent");
+const PRIMARY = String(CONFIG.primaryAgent || "").trim().toLowerCase();
+const IS_PRIMARY = PRIMARY !== "" && AGENT === PRIMARY;
+const PIN_FILES = CONFIG.pinFiles || ["state/session_id", "state/attach_session"];
+const AGENTS_ROOT = expand(CONFIG.agentsRoot || join(HOME, "Roni_workspace", "agents"));
+const SESSIONS_DIR = expand(CONFIG.sessionsDir || join(HOME, ".local/state/opencode/sessions"));
+
+/** name -> workspace dir: explicit config first, then whatever the disk shows. */
+function discoverWorkspaces() {
+  const out = {};
+  for (const [k, v] of Object.entries(CONFIG.workspaces || {})) out[String(k).toLowerCase()] = expand(v);
+  if (PRIMARY) out[PRIMARY] = out[PRIMARY] || HOME;
+  const walk = (dir, depth) => {
+    let ents;
+    try { ents = readdirSync(dir, { withFileTypes: true }); } catch { return; }
+    for (const ent of ents) {
+      if (!ent.isDirectory()) continue;
+      const d = join(dir, ent.name);
+      if (PIN_FILES.some((rel) => existsSync(join(d, rel)))) {
+        const name = ent.name.replace(/_agent$/, "").toLowerCase();
+        if (!out[name]) out[name] = d;
+      }
+      if (depth > 0) walk(d, depth - 1);
+    }
+  };
+  walk(AGENTS_ROOT, 1);
+  return out;
+}
+
+const WORKSPACES = discoverWorkspaces();
+const AGENT_HOME = WORKSPACES[AGENT] ?? (IS_PRIMARY ? HOME : join(AGENTS_ROOT, AGENT || "unknown-agent"));
+
+const COMPACTOR = expand(CONFIG.compactorDir || join(HOME, "Roni_workspace/infra/condoms/tool-call-compactor"));
+const SDK = join(COMPACTOR, "node_modules/@modelcontextprotocol/sdk/dist/esm/server/mcp.js");
+const { McpServer } = await import(pathToFileURL(SDK).href);
+const { createRequire } = await import("node:module");
+const requireFromCompactor = createRequire(join(COMPACTOR, "package.json"));
+const z = requireFromCompactor("zod");
+
 
 /**
  * SESSION SCOPED (owner, 2026-11-30: "make EVERYTHING session scoped"). The inbox and gate
@@ -62,30 +106,32 @@ function sessionScope() {
   // openbot_session for EVERY agent, so a non-Gideon pane whose own attach_session
   // was stale resolved to Gideon's session: tele_read showed his messages and
   // stamped his gate. A foreign agent only ever resolves within its own workspace.
-  const pins = IS_GIDEON
+  const pins = IS_PRIMARY
     ? [process.env.OC2_PIN, join(HOME, ".local/state/opencode", "openbot_session"), join(AGENT_HOME, "state", "attach_session"), join(AGENT_HOME, "state", "session_id")]
     : [process.env.OC2_PIN, join(AGENT_HOME, "state", "attach_session"), join(AGENT_HOME, "state", "session_id")];
   for (const p of pins) {
     if (!p) continue;
     try {
       const sid = String(readFileSync(p, "utf8")).trim();
-      if (sid) return join(HOME, ".local/state/opencode/sessions", sid);
+      if (sid) return join(SESSIONS_DIR, sid);
     } catch {}
   }
   return "";
 }
 const SCOPE = sessionScope();
-const INBOX = SCOPE ? join(SCOPE, "inbox.jsonl") : (IS_GIDEON ? "/tmp/clone_inbox.jsonl" : join(AGENT_HOME, "state", "inbox.jsonl"));
-const STATE_DIR = SCOPE || (IS_GIDEON ? join(HOME, ".local/state/opencode") : join(AGENT_HOME, "state"));
+const PRIMARY_INBOX = expand(CONFIG.fallbackInbox || join(HOME, "clone_inbox.jsonl"));
+const INBOX = SCOPE ? join(SCOPE, "inbox.jsonl") : (IS_PRIMARY ? PRIMARY_INBOX : join(AGENT_HOME, "state", "inbox.jsonl"));
+const PRIMARY_STATE = expand(CONFIG.primaryStateDir || join(HOME, ".local/state/opencode"));
+const STATE_DIR = SCOPE || (IS_PRIMARY ? PRIMARY_STATE : join(AGENT_HOME, "state"));
 const GATE = join(STATE_DIR, "tele-gate.json");
 const CURSOR = join(STATE_DIR, "tele-mcp-cursor.json");
-const REPORTER = join(HOME, ".local/bin/tele-report");
+const REPORTER = expand(CONFIG.reporter || join(HOME, ".local/bin/tele-report"));
 
-/** Send on this agent's own bot. Gideon's reporter is NEVER another agent's fallback. */
+/** Send on this agent's own bot. The primary reporter is NEVER another agent's fallback. */
 function sender() {
-  if (IS_GIDEON) return [REPORTER];
+  if (IS_PRIMARY) return [REPORTER];
   if (!AGENT) {
-    throw new Error("this tele server has no AGENT_NAME, so it cannot know whose bot it owns — refusing rather than posting on Gideon's");
+    throw new Error("this tele server has no AGENT_NAME, so it cannot know whose bot it owns — refusing rather than borrowing another agent's");
   }
   const perAgent = join(HOME, ".local/bin", `tele-send-${AGENT}`);
   if (existsSync(perAgent)) return [perAgent];
@@ -93,11 +139,11 @@ function sender() {
     const p = join(AGENT_HOME, rel);
     if (existsSync(p)) return ["python3", p];
   }
+  const ownMcp = expand(CONFIG.teleOwnMcp || join(HOME, "Roni_workspace/infra/telegram/telebridge/tele_own_mcp.py"));
   for (const rel of ["bot.env", "state/bot.env"]) {
-    const p = join(AGENT_HOME, rel);
-    if (existsSync(p)) return ["python3", join(HOME, "Roni_workspace/infra/telegram/telebridge/tele_own_mcp.py"), "--send-once"];
+    if (existsSync(join(AGENT_HOME, rel)) && existsSync(ownMcp)) return ["python3", ownMcp, "--send-once"];
   }
-  throw new Error(`no sender exists for agent ${AGENT}: refusing, because the only remaining option was Gideon's bot`);
+  throw new Error(`no sender exists for agent ${AGENT}: refusing, because the only remaining option was another agent's bot`);
 }
 
 function readJson(path, fallback) {
@@ -157,4 +203,4 @@ server.tool(
   },
 );
 
-await server.connect(await import(pathToFileURL("/home/roni/Roni_workspace/infra/condoms/tool-call-compactor/node_modules/@modelcontextprotocol/sdk/dist/esm/server/stdio.js").href).then((m) => new m.StdioServerTransport()));
+await server.connect(await import(pathToFileURL(join(COMPACTOR, "node_modules/@modelcontextprotocol/sdk/dist/esm/server/stdio.js")).href).then((m) => new m.StdioServerTransport()));
