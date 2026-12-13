@@ -67,3 +67,14 @@ Registered in the tool-call compactor as `mcp.wake-condom`, group `wake`.
 wake-condom serve | loop | tick | list
 wake-condom create --message "check the queue" --after 300 --repeat infinite --every 900
 ```
+
+## Our stack
+
+Built inside our own agent stack and recommended alongside it:
+
+- [tool-call-compactor](https://github.com/ronisaguey-ux/tool-call-compactor) — one MCP entry point for the agent: grouped tools, budgeted results, a single config line.
+- [tele-wake](https://github.com/ronisaguey-ux/tele-wake) — the Telegram side of the wake path.
+- [commit-condom](https://github.com/ronisaguey-ux/commit-condom) — the pre-push gate these commits go through: file and line caps, conventional subjects, secret scan.
+
+This project still runs standalone, but outside that stack you re-wire delivery, model fallback
+and the commit gate yourself.
