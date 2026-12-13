@@ -37,7 +37,9 @@ def _workspace_root() -> Path:
     env = os.environ.get("OC_WORKSPACE") or os.environ.get("ORCH_WORKSPACE")
     if env and Path(env).is_dir():
         return Path(env)
-    for candidate in (Path("/home/roni/Roni_workspace"), Path.home() / "Roni_workspace"):
+    override = os.environ.get("TASKKILL_WORKSPACE")
+    candidates = [Path(override)] if override else [Path("/home/roni/Roni_workspace"), Path.home() / "Roni_workspace", Path.home() / "workspace"]
+    for candidate in candidates:
         if candidate.is_dir():
             return candidate
     return Path.home() / "Roni_workspace"
