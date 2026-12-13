@@ -21,11 +21,11 @@ STATE_LOG="$HOME/.local/share/opencode/wake_delivery.log"
 # Owner's standard wake contract (2026-10-21): every wake must tell the agent to check the
 # inbox, acknowledge immediately, act, then report on tele — same words the other agents'
 # pollers carry. A bare "Bob: <text>" wake is the legacy form and is no longer sent.
-OWNER_ACK="THE OWNER HAS SENT A MESSAGE, READ AND REPLY WITH AN AKNOWLEDGE ASAP, THEN ACT ON IT, THEN REPORT ON TELE."
+OWNER_ACK="${WAKE_OWNER_ACK:-THE OWNER HAS SENT A MESSAGE, READ AND REPLY WITH AN AKNOWLEDGE ASAP, THEN ACT ON IT, THEN REPORT ON TELE.}"
 SENTINEL="$OWNER_ACK
 ⚡ tele monitor — check inbox: $INBOX
 (Read $INBOX first, acknowledge immediately, then act on it.)"
-WAKE_TAIL="(Read $INBOX first, acknowledge immediately, then act on it.)"
+WAKE_TAIL="${WAKE_TAIL_TEXT:-(Read $INBOX first, acknowledge immediately, then act on it.)}"
 GATE="$HOME/.local/bin/tele_inbox_gate.py"   # shared /main gate (2026-09-07)
 PATH="$HOME/.local/bin:/usr/local/bin:$PATH"
 
