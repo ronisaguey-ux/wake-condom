@@ -6,12 +6,12 @@
  * agents | create | send.
  *
  * Rules this file enforces:
- *  - A wake message may NEVER exceed 200 tokens (800 chars). The ONLY exception is
- *    an agent-to-agent wake (`agent_message`), capped at 500 tokens so a hand-off
+ *  - A wake message is capped by config (budget.maxTokens / maxChars). The exception is
+ *    an agent-to-agent wake (`agent_message`), capped by budget.maxTokensAgent / maxCharsAgent
  *    is not truncated. Budget is checked at creation, on update, and before fire.
  *  - Wakes are session scoped and timeline explicit: `at`, `after_seconds` or a
  *    shell `condition`; repetition is once | times(count) | infinite + every_seconds.
- *  - Single-flight scheduler lock, 500 active-wake ceiling, `ses_...` validation,
+ *  - Single-flight scheduler lock, configurable active-wake ceiling, `ses_...` validation,
  *    5 MB log rotation, 8 s condition timeout.
  */
 import {
@@ -332,7 +332,7 @@ function dueNow(w: Wake, t: number): boolean {
  * existed. It is ~30 lines of HTTP with the Basic auth from service.json, so it lives
  * here now and the JS sender is gone (owner, 2026-12-07).
  */
-export function sendPrompt(text: string, session: string, delivery: "queue" | "steer" = "queue"): { ok: boolean; reason?: string } {
+export function sendPrompt(text: string, session: string, delivery: "queue" | "steer" = "steer"): { ok: boolean; reason?: string } {
   let url = "", password = "";
   try {
     const svc = JSON.parse(readFileSync(SERVICE_JSON, "utf8")) as { url?: string; password?: string };
@@ -482,7 +482,7 @@ type ToolResult = { content: Array<{ type: "text"; text: string }>; isError: boo
 const TOOLS: ToolDef[] = [
   {
     name: "wake_create",
-    description: "Create a wake: a short message delivered by a timer or condition. Activation: at (ISO/epoch), after_seconds, or condition (shell command exiting 0). Repetition: once | times(count) | infinite; recurring needs every_seconds. Budget: 200 tokens (500 when agent_message).",
+    description: `Create a wake: a short message delivered by a timer or condition. Activation: at (ISO/epoch), after_seconds, or condition (shell command exiting 0). Repetition: once | times(count) | infinite; recurring needs every_seconds. Budget: ${MAX_TOKENS} tokens (${MAX_TOKENS_AGENT} when agent_message).`,
     inputSchema: {
       type: "object",
       properties: {
@@ -490,9 +490,9 @@ const TOOLS: ToolDef[] = [
         at: { type: "string" }, after_seconds: { type: "number" },
         condition: { type: "string" }, every_seconds: { type: "number" },
         repeat: { type: "string", enum: ["once", "times", "infinite"] }, count: { type: "number" },
-        agent: { type: "string", description: "Target agent (felicity, jimmy, mick, ...)." },
+        agent: { type: "string", description: "Target agent name; see the configured agents/aliases." },
         session: { type: "string" },
-        agent_message: { type: "boolean", description: "Agent-to-agent: 500-token cap." },
+        agent_message: { type: "boolean", description: `Agent-to-agent: ${MAX_TOKENS_AGENT}-token cap.` },
       },
       required: ["message"],
     },
@@ -688,7 +688,7 @@ else if (cmd === "agents") {
   const text = (rest[0] && !rest[0].startsWith("--")) ? rest[0] : "";
   const f = parseFlags(text ? rest.slice(1) : rest);
   const session = f.session || resolveSession();
-  const trimmed = [...String(text)].slice(0, 800).join("");
+  const trimmed = [...String(text)].slice(0, MAX_CHARS).join("");
   const r = sendPrompt(trimmed, session, rest.includes("--steer") ? "steer" : "queue");
   console.log(JSON.stringify({ ok: r.ok, session, reason: r.reason ?? null }, null, 2));
   if (!r.ok) process.exit(1);
