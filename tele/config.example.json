@@ -1,0 +1,13 @@
+{
+  "primaryAgent": "primary",
+  "agentsRoot": "/opt/agents",
+  "workspaces": { "primary": "/home/you" },
+  "pinFiles": ["state/session_id", "state/attach_session"],
+  "primaryPin": "~/.local/state/opencode/session_id",
+  "reporter": "~/.local/bin/tele-report",
+  "fallbackInbox": "~/inbox.jsonl",
+  "primaryStateDir": "~/.local/state/opencode",
+  "compactorDir": "/opt/tool-call-compactor",
+  "sessionsDir": "~/.local/state/opencode/sessions",
+  "teleOwnMcp": "/opt/telebridge/tele_own_mcp.py"
+}
