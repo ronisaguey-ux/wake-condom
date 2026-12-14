@@ -216,7 +216,8 @@ function agentPins(): Record<string, string> {
     let entries;
     try { entries = readdirSync(root, { withFileTypes: true }); } catch { continue; }
     for (const ent of entries) {
-      if (!ent.isDirectory()) continue;
+      // Agent workspaces are symlinks, so a dirent test alone reports zero agents.
+      if (!ent.isDirectory() && !ent.isSymbolicLink()) continue;
       for (const name of PIN_FILES) {
         try {
           const sid = readFileSync(join(root, ent.name, name), "utf8").trim().split("\n")[0].trim();
@@ -344,17 +345,33 @@ export function sendPrompt(text: string, session: string, delivery: "queue" | "s
   if (!url || !SESSION_RE.test(session)) return { ok: false, reason: "bad service url or session id" };
   const body = JSON.stringify(delivery === "steer" ? { text, delivery: "steer" } : { text });
   const target = new URL(`${url}/api/session/${session}/prompt`);
+  // Owner, 2026-12-13: a wake that lands mid-turn must not wait for the foreground tool call to
+  // finish. The TUI's ctrl-b posts here; so do we, before the prompt, so the running command is
+  // moved into background observation and the turn can read the wake immediately. A no-op when
+  // the session is idle or has nothing backgroundable.
+  const yieldUrl = new URL(`${url}/api/session/${session}/background`);
   const auth = Buffer.from(`opencode:${password}`).toString("base64");
   const result = spawnSync("/usr/bin/env", ["node", "-e", `
     const http = require("node:http");
-    const [target, body, auth] = process.argv.slice(1);
-    const u = new URL(target);
-    const req = http.request({ hostname: u.hostname, port: u.port, path: u.pathname + u.search,
-      method: "POST", headers: { "content-type": "application/json", "content-length": Buffer.byteLength(body), authorization: "Basic " + auth }, timeout: 600000 },
-      (res) => { let d=""; res.on("data",(c)=>d+=c); res.on("end",()=>{ process.exit(res.statusCode && res.statusCode < 400 ? 0 : 1); }); });
-    req.on("error", () => process.exit(2));
-    req.write(body); req.end();
-  `, target.toString(), body, auth], { timeout: 620000, encoding: "utf8", stdio: ["ignore", "ignore", "pipe"] });
+    const [yieldTarget, target, body, auth, sid] = process.argv.slice(1);
+    const post = (t, b, cb) => {
+      const u = new URL(t);
+      const req = http.request({ hostname: u.hostname, port: u.port, path: u.pathname + u.search,
+        method: "POST", headers: { "content-type": "application/json", "content-length": Buffer.byteLength(b || ""), authorization: "Basic " + auth }, timeout: 600000 },
+        (res) => { res.on("data", () => {}); res.on("end", () => cb(res.statusCode || 0)); });
+      req.on("error", () => cb(0));
+      req.on("timeout", () => { req.destroy(); cb(0); });
+      if (b) req.write(b);
+      req.end();
+    };
+    const fs = require("node:fs");
+    const log = (line) => { try { fs.appendFileSync(process.env.WAKE_DIAG_LOG || "/home/roni-saguey/.local/state/opencode/wake-condom.log", new Date().toISOString() + " " + line + "\\n"); } catch (e) {} };
+    // Background first: a failure here is not fatal, the prompt still lands.
+    post(yieldTarget, "", (bgCode) => {
+      log("background status=" + bgCode + " session=" + sid);
+      post(target, body, (code) => { log("prompt status=" + code + " session=" + sid); process.exit(code < 400 ? 0 : 1); });
+    });
+  `, yieldUrl.toString(), target.toString(), body, auth, session], { timeout: 620000, encoding: "utf8", stdio: ["ignore", "ignore", "pipe"] });
   if (result.status === 0) return { ok: true };
   return { ok: false, reason: (result.stderr || `status ${result.status}`).trim().slice(0, 200) };
 }
