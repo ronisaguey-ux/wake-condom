@@ -349,6 +349,12 @@ export function sendPrompt(text: string, session: string, delivery: "queue" | "s
   // finish. The TUI's ctrl-b posts here; so do we, before the prompt, so the running command is
   // moved into background observation and the turn can read the wake immediately. A no-op when
   // the session is idle or has nothing backgroundable.
+  // Owner, 2026-12-13: "on any input it presses ctrl+b on their tmux session". The HTTP
+  // background route is a no-op for some jobs; the keystroke is what the owner does by hand
+  // and it always works. Best-effort: a session with no tmux pane (headless) just skips it.
+  try {
+    spawnSync("/home/roni-saguey/.local/bin/session-bg", [session], { timeout: 15000, stdio: ["ignore", "ignore", "ignore"] });
+  } catch (e) {}
   const yieldUrl = new URL(`${url}/api/session/${session}/background`);
   const auth = Buffer.from(`opencode:${password}`).toString("base64");
   const result = spawnSync("/usr/bin/env", ["node", "-e", `
