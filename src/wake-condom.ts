@@ -711,11 +711,25 @@ else if (cmd === "agents") {
   const text = (rest[0] && !rest[0].startsWith("--")) ? rest[0] : "";
   const f = parseFlags(text ? rest.slice(1) : rest);
   const session = f.session || resolveSession();
-  const trimmed = [...String(text)].slice(0, MAX_CHARS).join("");
-  const r = sendPrompt(trimmed, session, rest.includes("--steer") ? "steer" : "queue");
+  // Owner, 2026-12-14: the 2.5k-char morning brief landed as 800 chars with no warning.
+  // An owner-flagged wake carries the owner's words whole; any other message over the
+  // budget keeps the full text in an overflow file and points at it from the wake.
+  const owner = process.env.OC_WAKE_OWNER === "1";
+  let out = String(text);
+  if (!owner && [...out].length > MAX_CHARS) {
+    const dir = join(homedir(), ".local/state/wake-condom/overflow");
+    mkdirSync(dir, { recursive: true });
+    const p = join(dir, `${Date.now()}-${Math.random().toString(36).slice(2, 8)}.md`);
+    writeFileSync(p, out);
+    const tail = `\n[message ${[...out].length} chars exceeds ${MAX_CHARS}; full text: ${p}]`;
+    out = [...out].slice(0, MAX_CHARS - [...tail].length).join("") + tail;
+    log(`prompt overflow ${text.length} -> ${p}`);
+  }
+  const r = sendPrompt(out, session, rest.includes("--steer") ? "steer" : "queue");
   console.log(JSON.stringify({ ok: r.ok, session, reason: r.reason ?? null }, null, 2));
   if (!r.ok) process.exit(1);
-} else if (cmd === "create" || cmd === "send") {
+}
+else if (cmd === "create" || cmd === "send") {
   const f = parseFlags(rest);
   try {
     const w = buildWake({
