@@ -6,7 +6,8 @@
     "maxTokens": 200,
     "maxTokensAgent": 500,
     "maxChars": 800,
-    "maxCharsAgent": 2000
+    "maxCharsAgent": 2000,
+    "overflowTokens": 100
   },
   "maxActiveWakes": 500,
   "tickMs": 15000,

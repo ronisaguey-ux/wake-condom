@@ -54,7 +54,7 @@ interface WakeConfig {
   stateDir: string;
   defaultSessionFile: string;
   serviceJson: string;
-  budget: { maxTokens: number; maxTokensAgent: number; maxChars: number; maxCharsAgent: number };
+  budget: { maxTokens: number; maxTokensAgent: number; maxChars: number; maxCharsAgent: number; overflowTokens: number };
   maxActiveWakes: number;
   tickMs: number;
   lockStaleSeconds: number;
@@ -69,7 +69,7 @@ function defaultConfig(): WakeConfig {
     stateDir: join(homedir(), ".local/state/wake-condom"),
     defaultSessionFile: join(homedir(), ".local/state/opencode/openbot_session"),
     serviceJson: join(homedir(), ".local/state/opencode/service.json"),
-    budget: { maxTokens: 200, maxTokensAgent: 500, maxChars: 800, maxCharsAgent: 2000 },
+    budget: { maxTokens: 200, maxTokensAgent: 500, maxChars: 800, maxCharsAgent: 2000, overflowTokens: 100 },
     maxActiveWakes: 500,
     tickMs: 15000,
     lockStaleSeconds: 60,
@@ -119,6 +119,7 @@ const MAX_TOKENS = CONFIG.budget.maxTokens;
 const MAX_CHARS = CONFIG.budget.maxChars;
 const MAX_TOKENS_AGENT = CONFIG.budget.maxTokensAgent;
 const MAX_CHARS_AGENT = CONFIG.budget.maxCharsAgent;
+const OVERFLOW_TOKENS = CONFIG.budget.overflowTokens ?? 100;
 const MAX_WAKES = CONFIG.maxActiveWakes;
 const COND_TIMEOUT = CONFIG.conditionTimeoutMs;
 const LOCK_FILE: string = join(STATE_DIR, "scheduler.lock");
@@ -204,6 +205,19 @@ function newId(): string {
   return `wake_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
 }
 
+// A wake is a nudge, not a document. Anything longer than OVERFLOW_TOKENS is written
+// to a file and the wake becomes a one-line pointer to it (owner rule, 2026-12-15).
+function fileOverflow(message: string): string {
+  if (countTokens(message) <= OVERFLOW_TOKENS) return message;
+  const dir = join(STATE_DIR, "overflow");
+  mkdirSync(dir, { recursive: true });
+  const stamp = new Date().toISOString().replace(/[-:]/g, "").replace(/\.\d+Z$/, "Z");
+  const digits = String(Math.floor(Math.random() * 1e20)).padStart(20, "0");
+  const file = join(dir, `${stamp}-${digits}-wake.md`);
+  writeFileSync(file, message + "\n");
+  return `read ${file}`;
+}
+
 // Agent discovery is configuration, not code: the shipped defaults are empty, and a
 // machine adds its own workspaces/aliases in ~/.config/wake-condom/config.json.
 const WORKSPACES: string[] = CONFIG.agents.workspaces;
@@ -261,8 +275,9 @@ function resolveSession(explicit?: string): string {
 }
 
 export function buildWake(input: WakeInput): Wake {
-  const message = String(input.message ?? "").trim();
-  if (!message) throw new Error("message is required");
+  const raw = String(input.message ?? "").trim();
+  if (!raw) throw new Error("message is required");
+  const message = fileOverflow(raw);
   const agentMessage = Boolean(input.agent_message ?? input.to_agent);
   const tokenCap = agentMessage ? MAX_TOKENS_AGENT : MAX_TOKENS;
   const charCap = agentMessage ? MAX_CHARS_AGENT : MAX_CHARS;
@@ -395,13 +410,14 @@ export function markWake(session: string): void {
 }
 
 export function fire(w: Pick<Wake, "id" | "message" | "session">): { ok: boolean; reason?: string | null; dry?: boolean } {
-  if (countTokens(w.message) > MAX_TOKENS_AGENT) { log(`refused ${w.id}: over budget`); return { ok: false, reason: "over token budget" }; }
+  const message = fileOverflow(w.message);
+  if (countTokens(message) > MAX_TOKENS_AGENT) { log(`refused ${w.id}: over budget`); return { ok: false, reason: "over token budget" }; }
   const session = w.session || resolveSession();
   if (!session) return { ok: false, reason: "no session" };
   if (process.env.WAKE_CONDOM_DRYRUN === "1") { log(`dry-run ${w.id}: ${w.message.slice(0, 50)}`); return { ok: true, dry: true }; }
-  const r = sendPrompt(w.message, session);
+  const r = sendPrompt(message, session);
   if (r.ok) markWake(session);
-  log(`fire ${w.id} ok=${r.ok} ${r.reason ? r.reason.slice(0, 100) : ""} :: ${w.message.slice(0, 50)}`);
+  log(`fire ${w.id} ok=${r.ok} ${r.reason ? r.reason.slice(0, 100) : ""} :: ${message.slice(0, 50)}`);
   return r.ok ? { ok: true } : { ok: false, reason: r.reason };
 }
 
